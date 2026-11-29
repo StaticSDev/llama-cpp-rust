@@ -56,7 +56,7 @@ target/release/llama-web \
 ```
 
 Open <http://127.0.0.1:8080/>. The interface keeps chats in `localStorage`,
-shows prefill progress as ten pixel segments, and reports prefill and decode
+shows prefill progress as ten pixel segments, reports tok/s and ms/tok, and offers
 speed in tokens per second. One request is handled at a time.
 
 API:
@@ -128,8 +128,8 @@ models/        local GGUF files, gitignored
 ## Tests
 
 ```sh
-cargo test                 # 289 passed
-cargo test --features cuda # 289 passed
+cargo test                 # 292 passed
+cargo test --features cuda # 292 passed
 ```
 
 Zero warnings in both configurations.
