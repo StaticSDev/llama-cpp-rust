@@ -42,10 +42,10 @@ target/release/llama-rs \
 Без `--features cuda` флаг `--gpu` отдаёт понятную ошибку.
 
 В GPU-режиме весь граф на токен считается на устройстве: эмбеддинг, RMS/L2-нормы,
-RoPE,причинная свёртка, gated delta net, внимание с KV-кэшем, SwiGLU, tied LM head и
-argmax. Жадная генерация поддерживается; temperature и top-p пока считаются на
-CPU, поэтому с `--gpu` используй `--temp 0`. KV-кэш ограничен 4096 токенами,
-чтобы поместиться в карту на 6 ГБ.
+RoPE, причинная свёртка, gated delta net, внимание с KV-кэшем, SwiGLU, tied LM head и
+argmax. Жадная генерация и temperature-сэмплинг работают на GPU; top-p в
+GPU-пути игнорируется. KV-кэш GPU ограничен 4096 токенами, чтобы поместиться
+в карту на 6 ГБ.
 
 ## Веб-чат
 
@@ -130,8 +130,8 @@ models/        локальные GGUF, не в git
 ## Тесты
 
 ```sh
-cargo test                 # 288 прошли
-cargo test --features cuda # 288 прошли
+cargo test                 # 289 прошли
+cargo test --features cuda # 289 прошли
 ```
 
 Ноль предупреждений в обеих конфигурациях.

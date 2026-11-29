@@ -43,9 +43,8 @@ Without `--features cuda`, the `--gpu` flag returns a clear error.
 
 In GPU mode the whole per-token graph runs on the device: embeddings, RMS/L2
 norms, RoPE, causal conv, gated delta net, attention with a KV cache, SwiGLU,
-the tied LM head and argmax. Greedy sampling is supported; temperature and
-top-p sampling are still CPU-only, so use `--temp 0` with `--gpu`. The GPU KV
-cache is capped at 4096 tokens to fit a 6 GB card.
+the tied LM head and argmax. Greedy and temperature sampling run on the GPU;
+top-p is ignored on the GPU path. The GPU KV cache is capped at 4096 tokens to
 
 ## Web chat
 
@@ -129,8 +128,8 @@ models/        local GGUF files, gitignored
 ## Tests
 
 ```sh
-cargo test                 # 288 passed
-cargo test --features cuda # 288 passed
+cargo test                 # 289 passed
+cargo test --features cuda # 289 passed
 ```
 
 Zero warnings in both configurations.
