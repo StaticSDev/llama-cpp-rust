@@ -1,0 +1,42 @@
+{
+  "url": "http://127.0.0.1:8080",
+  "prompt_words": 40,
+  "prompt_chars": 249,
+  "runs": 2,
+  "samples": {
+    "32": [
+      {
+        "prompt_tokens": 78,
+        "prompt_ms": 1042,
+        "prompt_tok_s": 74.85604858398438,
+        "tokens": 32,
+        "gen_ms": 903,
+        "tok_s": 35.43743133544922,
+        "run": 1,
+        "n_predict": 32
+      },
+      {
+        "prompt_tokens": 78,
+        "prompt_ms": 999,
+        "prompt_tok_s": 78.07807922363281,
+        "tokens": 32,
+        "gen_ms": 903,
+        "tok_s": 35.43743133544922,
+        "run": 2,
+        "n_predict": 32
+      }
+    ]
+  },
+  "summary": {
+    "32": {
+      "prompt_tok_s": {
+        "mean": 76.47,
+        "min": 74.86
+      },
+      "tok_s": {
+        "mean": 35.44,
+        "min": 35.44
+      }
+    }
+  }
+}
