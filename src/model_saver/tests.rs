@@ -6,7 +6,7 @@ use crate::gguf::{
     gguf_find_key, gguf_get_alignment, gguf_get_arr_data, gguf_get_arr_n, gguf_get_arr_str,
     gguf_get_arr_type, gguf_get_kv_type, gguf_get_n_kv, gguf_get_n_tensors, gguf_get_tensor_name,
     gguf_get_tensor_ne, gguf_get_tensor_type, gguf_get_val_bool, gguf_get_val_f32,
-    gguf_get_val_i32, gguf_get_val_i64, gguf_get_val_str, gguf_get_val_u32, gguf_get_val_u64,
+    gguf_get_val_i32, gguf_get_val_i64, gguf_get_val_str, gguf_get_val_u32,
     gguf_init_from_file, GgufContext, GgmlContext, GgmlType, GgufInitParams, GgufType,
     GGML_MAX_DIMS,
 };

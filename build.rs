@@ -10,7 +10,17 @@ fn main() {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo must set OUT_DIR"));
     let archive = out_dir.join("liblcrcuda.a");
 
-    let status = Command::new("nvcc")
+    let nvcc = env::var_os("NVCC")
+        .map(PathBuf::from)
+        .or_else(|| {
+            ["nvcc", "/opt/cuda/bin/nvcc", "/usr/local/cuda/bin/nvcc"]
+                .iter()
+                .map(PathBuf::from)
+                .find(|p| p.exists())
+        })
+        .unwrap_or_else(|| PathBuf::from("nvcc"));
+
+    let status = Command::new(&nvcc)
         .args(["-O3", "-arch=sm_75", "-lib", "-o"])
         .arg(&archive)
         .arg("cuda/lcr_kernels.cu")
