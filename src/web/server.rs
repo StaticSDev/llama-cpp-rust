@@ -7,8 +7,9 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use crate::core::Result;
 use crate::json::{Item, Json};
-use crate::runtime::generate::{generate_stream_with_reasoning, Event, Stats};
+use crate::runtime::generate::{generate_stream, generate_stream_with_reasoning, Event, Stats};
 use crate::runtime::types::Weights;
 
 const MAX_HEADERS: usize = 8 * 1024;
@@ -176,6 +177,80 @@ fn models(stream: &TcpStream, model_path: &str) -> io::Result<()> {
     respond_json(stream, "200 OK", &json)
 }
 
+const THINK_DRAFT_TOKENS: usize = 64;
+const THINK_SUMMARY_CHARS: usize = 500;
+const THINK_CLOSE: &str = "</think>\n\n";
+
+/// Qwen3.5 never closes an open `<think>` block, so bound reasoning ourselves:
+/// draft thoughts, keep a short summary, then answer in no-think mode.
+fn generate_with_reasoning<F: FnMut(Event)>(
+    w: &Weights,
+    prompt: &str,
+    n: usize,
+    temp: f32,
+    top_p: f32,
+    reasoning: bool,
+    mut on_event: F,
+) -> Result<(String, Stats)> {
+    if !reasoning {
+        return generate_stream_with_reasoning(w, prompt, n, temp, top_p, false, on_event);
+    }
+
+    // Thinking tokens stream live; the returned text carries only a summary.
+    // Prompt events belong to the answer pass, so they are dropped here.
+    let (draft, draft_stats) = generate_stream_with_reasoning(
+        w,
+        prompt,
+        THINK_DRAFT_TOKENS,
+        temp,
+        top_p,
+        true,
+        |event| {
+            if let Event::Token(text) = event {
+                on_event(Event::Token(text));
+            }
+        },
+    )?;
+    let summary = thinking_summary(&draft);
+    on_event(Event::Token(THINK_CLOSE));
+
+    let (answer, answer_stats) = generate_stream(w, prompt, n, temp, top_p, &mut on_event)?;
+
+    let mut text = String::with_capacity(summary.len() + THINK_CLOSE.len() + answer.len());
+    text.push_str("<think>\n");
+    text.push_str(&summary);
+    text.push_str(THINK_CLOSE);
+    text.push_str(&answer);
+
+    let stats = Stats {
+        prompt_tokens: answer_stats.prompt_tokens,
+        prompt_ms: answer_stats.prompt_ms,
+        tokens: draft_stats.tokens + answer_stats.tokens,
+        gen_ms: draft_stats.gen_ms + answer_stats.gen_ms,
+    };
+    Ok((text, stats))
+}
+
+fn thinking_summary(draft: &str) -> String {
+    let mut text = draft.strip_prefix("<think>").unwrap_or(draft);
+    if let Some(rest) = text.strip_prefix("\r\n").or_else(|| text.strip_prefix('\n')) {
+        text = rest;
+    }
+    let text = text.trim_start();
+    let mut cut = text.len();
+    let mut boundary = None;
+    for (chars, (byte, c)) in text.char_indices().enumerate() {
+        if chars >= THINK_SUMMARY_CHARS {
+            cut = byte;
+            break;
+        }
+        if matches!(c, '.' | '!' | '?') {
+            boundary = Some(byte + c.len_utf8());
+        }
+    }
+    text[..boundary.unwrap_or(cut)].trim_end().to_string()
+}
+
 fn openai_chat(
     stream: &TcpStream,
     weights: &Weights,
@@ -233,7 +308,7 @@ fn openai_chat(
 
     // In GPU mode generate_stream rejects temp > 0 (greedy-only sampler),
     // the same way /api/chat does.
-    let (text, stats) = match generate_stream_with_reasoning(
+    let (text, stats) = match generate_with_reasoning(
         weights,
         &prompt,
         n,
@@ -328,7 +403,7 @@ fn chat(stream: &TcpStream, weights: &Weights, body: &[u8], streaming: bool) -> 
     }
 
     if !streaming {
-        return match generate_stream_with_reasoning(
+        return match generate_with_reasoning(
             weights,
             &prompt,
             n as usize,
@@ -359,7 +434,7 @@ fn chat(stream: &TcpStream, weights: &Weights, body: &[u8], streaming: bool) -> 
     };
 
     let mut started = false;
-    let result = generate_stream_with_reasoning(
+    let result = generate_with_reasoning(
         weights,
         &prompt,
         n as usize,
@@ -458,4 +533,33 @@ fn respond(stream: &TcpStream, status: &str, content_type: &str, body: &[u8]) ->
     stream.write_all(header.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thinking_summary_strips_tag_and_keeps_short_text() {
+        assert_eq!(
+            thinking_summary("<think>\nКоротко. Всё готово. Хвост"),
+            "Коротко. Всё готово."
+        );
+    }
+
+    #[test]
+    fn thinking_summary_cuts_at_sentence_boundary() {
+        let draft = format!("<think>\n{} Остальное не нужно.", "Предложение. ".repeat(60));
+        let summary = thinking_summary(&draft);
+        assert!(summary.chars().count() <= THINK_SUMMARY_CHARS);
+        assert!(summary.ends_with('.'));
+        assert!(!summary.contains("<think>"));
+    }
+
+    #[test]
+    fn thinking_summary_never_splits_utf8() {
+        let summary = thinking_summary(&format!("<think>\n{}", "ж".repeat(600)));
+        assert_eq!(summary.chars().count(), THINK_SUMMARY_CHARS);
+        assert!(summary.chars().all(|c| c == 'ж'));
+    }
 }
