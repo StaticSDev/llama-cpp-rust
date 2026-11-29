@@ -2,6 +2,12 @@
   'use strict';
 
   const STORE_KEY = 'local-inference.chats.v1';
+  const VERSION_KEY = 'local-inference.version';
+  // Old chats contain Qwen's long thinking monologue; drop them once.
+  if (localStorage.getItem(VERSION_KEY) !== '2') {
+    localStorage.removeItem(STORE_KEY);
+    localStorage.setItem(VERSION_KEY, '2');
+  }
   const OPTIONS = { n_predict: 2048, temp: 0, top_p: 0.9 };
   const TITLE_MAX = 36;
 
