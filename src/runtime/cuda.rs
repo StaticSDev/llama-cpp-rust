@@ -616,6 +616,10 @@ impl CudaWeights {
         check_rc("lcr_batch_attn", rc)
     }
 
+    pub(crate) fn ctx_ptr(&self) -> *mut c_void {
+        self.ctx
+    }
+
     pub(crate) fn read_i32(&self, src: *const c_void, dst: &mut c_int) -> Result<()> {
         let rc = unsafe { lcr_gpu_read_i32(self.ctx, src, dst) };
         check_rc("lcr_gpu_read_i32", rc)

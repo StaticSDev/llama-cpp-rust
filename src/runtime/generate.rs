@@ -16,13 +16,25 @@ fn forward_logits(w: &Weights, st: &mut ModelState, tok: Token) -> Result<Vec<f3
 
 /// Advance the model by `token` and return the candidate for the next step.
 ///
-/// The GPU graph returns greedy tokens; the CPU path samples from logits.
+/// The GPU path samples on-device; the CPU path samples from host logits.
 pub fn next_token(w: &Weights, st: &mut ModelState, token: i32) -> Result<Token> {
     #[cfg(feature = "cuda")]
     if let Some(mut graph) = w.gpu_graph_lock() {
         let next = graph.forward_token(w, token, st.pos)?;
         st.pos += 1;
-        return Ok(next);
+        let temp = st.sampling.as_ref().map_or(0.0, |s| s.temp);
+        if temp <= 0.0 {
+            return Ok(next);
+        }
+        // One RNG draw per token seeds the device sampler; top-p is ignored.
+        let seed = match st.sampling.as_mut() {
+            Some(s) => s.rng.next_u32(),
+            None => SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u32,
+        };
+        return graph.sample_last(temp, seed);
     }
     let logits = forward_logits(w, st, token)?;
     Ok(match st.sampling.as_mut() {
@@ -86,13 +98,6 @@ pub fn generate_stream<F: FnMut(Event)>(
     top_p: f32,
     mut on_event: F,
 ) -> Result<(String, Stats)> {
-    #[cfg(feature = "cuda")]
-    if temp > 0.0 && w.gpu_graph_lock().is_some() {
-        return Err(Error::new(
-            "top-p sampling on GPU is not ported yet; use --temp 0",
-        ));
-    }
-
     #[cfg(feature = "cuda")]
     {
         if let Some(graph) = w.gpu_graph_lock() {

@@ -5,6 +5,7 @@
 
 use crate::core::{Error, Result};
 use crate::runtime::cuda::CudaWeights;
+use crate::runtime::gpu_sample;
 use crate::runtime::types::{ModelParams, Weight, Weights};
 use std::ffi::c_void;
 use std::ptr;
@@ -622,6 +623,26 @@ impl GpuWorkspace {
         let mut next = 0i32;
         cuda.sync()?;
         cuda.read_i32(self.argmax.cast_const().cast::<c_void>(), &mut next)?;
+        Ok(next)
+    }
+
+    /// Sample from the device logits left by `forward_token` or `prefill_tokens`.
+    /// Top-p is ignored on GPU: the kernel rejects `top_p < 1.0`.
+    pub fn sample_last(&mut self, temp: f32, seed: u32) -> Result<i32> {
+        let out = self.argmax.cast::<i32>();
+        gpu_sample::sample_device(
+            self.cuda.ctx_ptr(),
+            self.logits,
+            self.d.vocab,
+            temp,
+            1.0,
+            seed,
+            out,
+        )?;
+        self.cuda.sync()?;
+        let mut next = 0i32;
+        self.cuda
+            .read_i32(out.cast_const().cast::<c_void>(), &mut next)?;
         Ok(next)
     }
 
