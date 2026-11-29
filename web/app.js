@@ -2,7 +2,7 @@
   'use strict';
 
   const STORE_KEY = 'local-inference.chats.v1';
-  const OPTIONS = { n_predict: 256, temp: 0, top_p: 0.9 };
+  const OPTIONS = { n_predict: 2048, temp: 0, top_p: 0.9 };
   const TITLE_MAX = 36;
 
   const $ = (id) => document.getElementById(id);

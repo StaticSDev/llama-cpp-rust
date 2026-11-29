@@ -189,8 +189,8 @@ impl GpuWorkspace {
             "ssm state size",
         )?;
 
-        // Cap KV at 4096 tokens so eight full-attention caches fit in 6 GB VRAM.
-        let seq_cap = p.n_ctx.min(4096);
+        // Cap KV at 8192 tokens so eight full-attention caches fit in 6 GB VRAM.
+        let seq_cap = p.n_ctx.min(8192);
         if seq_cap == 0 {
             return Err(Error::new("zero context length"));
         }

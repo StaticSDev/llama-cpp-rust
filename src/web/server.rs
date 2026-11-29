@@ -12,7 +12,7 @@ use crate::runtime::types::Weights;
 
 const MAX_HEADERS: usize = 8 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
-const MAX_TOKENS: usize = 512;
+const MAX_TOKENS: usize = 8192;
 
 /// Serve `weights` on an already-bound listener until the process exits.
 ///

@@ -44,7 +44,7 @@ Without `--features cuda`, the `--gpu` flag returns a clear error.
 In GPU mode the whole per-token graph runs on the device: embeddings, RMS/L2
 norms, RoPE, causal conv, gated delta net, attention with a KV cache, SwiGLU,
 the tied LM head and argmax. Greedy and temperature sampling run on the GPU;
-top-p is ignored on the GPU path. The GPU KV cache is capped at 4096 tokens to
+top-p is ignored on the GPU path. The GPU KV cache is capped at 8192 tokens to
 
 ## Web chat
 
