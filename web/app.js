@@ -3,6 +3,7 @@
 
   const STORE_KEY = 'local-inference.chats.v1';
   const VERSION_KEY = 'local-inference.version';
+  const REASONING_KEY = 'local-inference.reasoning';
   // Old chats contain Qwen's long thinking monologue; drop them once.
   if (localStorage.getItem(VERSION_KEY) !== '2') {
     localStorage.removeItem(STORE_KEY);
@@ -28,6 +29,7 @@
     empty: $('empty'),
     form: $('composer'),
     textarea: $('prompt'),
+    reasoning: $('reasoning'),
     send: $('send'),
     segments: $('segments'),
     tPrefill: $('t-prefill'),
@@ -306,6 +308,221 @@
     }
   }
 
+  // Markdown: DOM-only. No innerHTML, no model text as markup.
+  const FENCE_RE = /^\s*```([A-Za-z0-9_+#.-]*)\s*$/;
+  const FENCE_END_RE = /^\s*```\s*$/;
+  const HEADING_RE = /^\s*(#{1,3})\s+(.*)$/;
+  const HR_RE = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/;
+  const UL_RE = /^\s*[-*+]\s+(.*)$/;
+  const OL_RE = /^\s*\d+[.)]\s+(.*)$/;
+  const QUOTE_RE = /^\s*>\s?(.*)$/;
+
+  function isBlank(line) {
+    return line.trim() === '';
+  }
+
+  function isBlockStart(line) {
+    return FENCE_RE.test(line) || HEADING_RE.test(line) || HR_RE.test(line)
+      || UL_RE.test(line) || OL_RE.test(line) || QUOTE_RE.test(line);
+  }
+
+  function safeUrl(raw) {
+    const s = String(raw).trim();
+    if (!/^https?:\/\//i.test(s)) return null;
+    try {
+      const u = new URL(s);
+      return u.protocol === 'http:' || u.protocol === 'https:' ? s : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function wrapInline(tag, inner) {
+    const node = document.createElement(tag);
+    renderInline(inner, node);
+    return node;
+  }
+
+  function renderInline(text, parent) {
+    let rest = String(text);
+    const patterns = [
+      {
+        re: /`([^`]+)`/,
+        make: (m) => {
+          const code = document.createElement('code');
+          code.className = 'md-code';
+          code.textContent = m[1];
+          return code;
+        },
+      },
+      {
+        re: /\[([^\]]+)\]\(([^)\s]+)\)/,
+        make: (m) => {
+          const href = safeUrl(m[2]);
+          if (!href) return document.createTextNode(m[0]);
+          const a = document.createElement('a');
+          a.href = href;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          renderInline(m[1], a);
+          return a;
+        },
+      },
+      { re: /\*\*([^*]+)\*\*/, make: (m) => wrapInline('strong', m[1]) },
+      { re: /__([^_]+)__/, make: (m) => wrapInline('strong', m[1]) },
+      { re: /~~([^~]+)~~/, make: (m) => wrapInline('del', m[1]) },
+      { re: /\*([^*]+)\*/, make: (m) => wrapInline('em', m[1]) },
+      { re: /_([^_]+)_/, make: (m) => wrapInline('em', m[1]) },
+    ];
+
+    while (rest.length) {
+      let best = null;
+      for (const pattern of patterns) {
+        const m = pattern.re.exec(rest);
+        if (m && (!best || m.index < best.m.index)) best = { m, pattern };
+      }
+      if (!best) {
+        parent.appendChild(document.createTextNode(rest));
+        break;
+      }
+      if (best.m.index > 0) {
+        parent.appendChild(document.createTextNode(rest.slice(0, best.m.index)));
+      }
+      parent.appendChild(best.pattern.make(best.m));
+      rest = rest.slice(best.m.index + best.m[0].length);
+    }
+  }
+
+  function renderBlocks(lines, container) {
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+
+      if (isBlank(line)) { i++; continue; }
+
+      const fence = FENCE_RE.exec(line);
+      if (fence) {
+        const lang = fence[1] || '';
+        const codeLines = [];
+        i++;
+        while (i < lines.length && !FENCE_END_RE.test(lines[i])) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++;
+        const block = document.createElement('div');
+        block.className = 'code-block';
+        if (lang) {
+          const head = document.createElement('div');
+          head.className = 'code-head mono';
+          head.textContent = lang;
+          block.appendChild(head);
+        }
+        const pre = document.createElement('pre');
+        const code = document.createElement('code');
+        code.textContent = codeLines.join('\n');
+        pre.appendChild(code);
+        block.appendChild(pre);
+        container.appendChild(block);
+        continue;
+      }
+
+      const heading = HEADING_RE.exec(line);
+      if (heading) {
+        const h = document.createElement('h' + heading[1].length);
+        renderInline(heading[2], h);
+        container.appendChild(h);
+        i++;
+        continue;
+      }
+
+      if (HR_RE.test(line)) {
+        container.appendChild(document.createElement('hr'));
+        i++;
+        continue;
+      }
+
+      const ul = UL_RE.exec(line);
+      const ol = OL_RE.exec(line);
+      if (ul || ol) {
+        const ordered = !!ol;
+        const re = ordered ? OL_RE : UL_RE;
+        const list = document.createElement(ordered ? 'ol' : 'ul');
+        let m = ordered ? ol : ul;
+        while (m) {
+          const li = document.createElement('li');
+          renderInline(m[1], li);
+          list.appendChild(li);
+          i++;
+          if (i >= lines.length) break;
+          m = re.exec(lines[i]);
+        }
+        container.appendChild(list);
+        continue;
+      }
+
+      const quote = QUOTE_RE.exec(line);
+      if (quote) {
+        const quoted = [];
+        let m = quote;
+        while (m) {
+          quoted.push(m[1]);
+          i++;
+          if (i >= lines.length) break;
+          m = QUOTE_RE.exec(lines[i]);
+        }
+        const bq = document.createElement('blockquote');
+        renderBlocks(quoted, bq);
+        container.appendChild(bq);
+        continue;
+      }
+
+      const para = [];
+      while (i < lines.length && !isBlank(lines[i]) && !isBlockStart(lines[i])) {
+        para.push(lines[i]);
+        i++;
+      }
+      if (para.length) {
+        const p = document.createElement('p');
+        para.forEach((textLine, idx) => {
+          if (idx) p.appendChild(document.createElement('br'));
+          renderInline(textLine, p);
+        });
+        container.appendChild(p);
+        continue;
+      }
+
+      const p = document.createElement('p');
+      p.textContent = line;
+      container.appendChild(p);
+      i++;
+    }
+  }
+
+  function renderMarkdown(text, container) {
+    container.replaceChildren();
+    if (!text) return;
+    const lines = String(text).replace(/\r\n?/g, '\n').split('\n');
+    renderBlocks(lines, container);
+  }
+
+  function summarizeReasoning(text) {
+    const one = String(text || '').replace(/\s+/g, ' ').trim();
+    return one.length > 80 ? one.slice(0, 80) + '…' : one;
+  }
+
+  function setReasoning(view, text) {
+    renderMarkdown(text, view.reasoningText);
+    view.reasoningSummary.textContent = summarizeReasoning(text);
+    view.reasoning.hidden = !text;
+  }
+
+  function setReasoningExpanded(view, expanded) {
+    view.reasoningBtn.setAttribute('aria-expanded', String(expanded));
+    view.reasoningText.hidden = !expanded;
+    view.reasoningSummary.hidden = expanded;
+  }
+
   function renderMessages() {
     messageViews = new Map();
     el.messages.replaceChildren();
@@ -333,22 +550,46 @@
       if (msg.role === 'assistant' || msg.role === 'error') {
         const wrap = document.createElement('div');
         wrap.className = 'reasoning';
-        const label = document.createElement('span');
+
+        const label = document.createElement('button');
+        label.type = 'button';
         label.className = 'reasoning-label mono';
         label.textContent = 'Reasoning';
+        label.setAttribute('aria-expanded', 'false');
+
+        const summary = document.createElement('span');
+        summary.className = 'reasoning-summary mono';
+
         const reasoningText = document.createElement('div');
         reasoningText.className = 'reasoning-text';
-        wrap.append(label, reasoningText);
+        reasoningText.id = 'reasoning-' + msg.id;
+        label.setAttribute('aria-controls', reasoningText.id);
+
+        wrap.append(label, summary, reasoningText);
 
         const body = document.createElement('div');
         body.className = 'text';
         item.append(meta, wrap, body);
 
+        const view = {
+          run: stamp,
+          reasoning: wrap,
+          reasoningBtn: label,
+          reasoningSummary: summary,
+          reasoningText,
+          body,
+        };
+        label.addEventListener('click', () => {
+          setReasoningExpanded(view, label.getAttribute('aria-expanded') !== 'true');
+        });
+        setReasoningExpanded(view, false);
+
         const parts = splitReply(msg.text);
-        reasoningText.textContent = parts.reasoning;
-        wrap.hidden = !parts.reasoning;
-        body.textContent = parts.answer;
-        messageViews.set(msg.id, { run: stamp, reasoning: wrap, reasoningText, body });
+        setReasoning(view, parts.reasoning);
+        if (msg.role === 'assistant') renderMarkdown(parts.answer, body);
+        else body.textContent = parts.answer;
+
+        messageViews.set(msg.id, view);
       } else {
         const body = document.createElement('div');
         body.className = 'text';
@@ -452,7 +693,7 @@
       const response = await fetch('/api/chat/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt, ...OPTIONS }),
+        body: JSON.stringify({ prompt, reasoning: el.reasoning.checked, ...OPTIONS }),
       });
       if (!response.ok || !response.body) {
         const data = await response.json().catch(() => null);
@@ -492,9 +733,9 @@
           replyMsg.reasoning = parts.reasoning;
           const view = messageViews.get(replyMsg.id);
           if (view) {
-            view.reasoningText.textContent = parts.reasoning;
-            view.reasoning.hidden = !parts.reasoning;
-            view.body.textContent = parts.answer;
+            // Keep the user's expanded/collapsed choice while tokens stream in.
+            setReasoning(view, parts.reasoning);
+            renderMarkdown(parts.answer, view.body);
           }
 
           live.elapsedMs = performance.now() - firstTokenAt;
@@ -615,6 +856,24 @@
   el.scrim.addEventListener('click', () => setDrawer(false));
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && el.sidebar.classList.contains('open')) setDrawer(false);
+  });
+
+  function loadReasoning() {
+    try {
+      const raw = localStorage.getItem(REASONING_KEY);
+      return raw === null ? true : raw === '1';
+    } catch (_) {
+      return true;
+    }
+  }
+
+  el.reasoning.checked = loadReasoning();
+  el.reasoning.addEventListener('change', () => {
+    try {
+      localStorage.setItem(REASONING_KEY, el.reasoning.checked ? '1' : '0');
+    } catch (_) {
+      // Storage may be blocked; the in-memory choice still applies.
+    }
   });
 
   autoGrow();
