@@ -611,6 +611,8 @@ struct LcrContext {
     LcrWeightMeta *metas;
     LcrWeightMeta *d_metas; /* device copy used by the grouped matvec kernels */
     int count;
+    float *d_sample_max; /* sampling scratch, allocated once at init */
+    float *d_sample_sum;
 };
 
 // GGML row size: bytes = in / block_size * block_bytes.
@@ -779,6 +781,17 @@ int lcr_gpu_init(void **ctx_out, int device) {
         free(c);
         return LCR_ERR_CUDA;
     }
+    if (cudaMalloc(&c->d_sample_max, sizeof(float)) != cudaSuccess) {
+        cudaStreamDestroy(c->stream);
+        free(c);
+        return LCR_ERR_CUDA;
+    }
+    if (cudaMalloc(&c->d_sample_sum, sizeof(float)) != cudaSuccess) {
+        cudaFree(c->d_sample_max);
+        cudaStreamDestroy(c->stream);
+        free(c);
+        return LCR_ERR_CUDA;
+    }
     *ctx_out = c;
     return LCR_OK;
 }
@@ -791,6 +804,8 @@ void lcr_gpu_free(void *ctx) {
     cudaSetDevice(c->device);
     cudaStreamSynchronize(c->stream);
     cudaStreamDestroy(c->stream);
+    if (c->d_sample_max) cudaFree(c->d_sample_max);
+    if (c->d_sample_sum) cudaFree(c->d_sample_sum);
     lcr_release_device(c);
     free(c);
 }
@@ -1350,6 +1365,56 @@ __global__ void lcr_argmax_kernel(const float *x, int n, int *out) {
     }
 }
 
+// Temperature sampling. One block keeps both reductions in a fixed order:
+// grid-stride accumulation followed by lcr_block_max / lcr_block_sum. The two
+// scratch scalars live in the context, so this path needs no host transfer.
+__global__ void lcr_sample_stats_kernel(const float * __restrict__ logits, int n,
+                                        float temp, float * __restrict__ d_max,
+                                        float * __restrict__ d_sum) {
+    __shared__ float tmp[LCR_BLOCK_SIZE / 32];
+    const int tid = threadIdx.x;
+    float m = -INFINITY;
+    for (int i = tid; i < n; i += LCR_BLOCK_SIZE) {
+        m = fmaxf(m, logits[i]);
+    }
+    m = lcr_block_max(m, tmp);
+    float s = 0.0f;
+    for (int i = tid; i < n; i += LCR_BLOCK_SIZE) {
+        s += expf((logits[i] - m) / temp);
+    }
+    s = lcr_block_sum(s, tmp);
+    if (tid == 0) {
+        d_max[0] = m;
+        d_sum[0] = s;
+    }
+}
+
+// Thread 0 walks candidates in index order until the cumulative unnormalized
+// mass reaches u * sum. One LCG advance per call makes draws reproducible.
+__global__ void lcr_sample_scan_kernel(const float * __restrict__ logits, int n,
+                                       float temp, const float * __restrict__ d_max,
+                                       const float * __restrict__ d_sum,
+                                       unsigned int seed, int * __restrict__ out) {
+    if (threadIdx.x != 0) {
+        return;
+    }
+    const float m = d_max[0];
+    const float total = d_sum[0];
+    const unsigned int state = 1664525u * seed + 1013904223u;
+    const float u = (float)(state >> 8) * (1.0f / 16777216.0f);
+    const float target = u * total;
+    float acc = 0.0f;
+    int chosen = n - 1;
+    for (int i = 0; i < n; ++i) {
+        acc += expf((logits[i] - m) / temp);
+        if (acc >= target) {
+            chosen = i;
+            break;
+        }
+    }
+    out[0] = chosen;
+}
+
 // --- fused per-head kernels -------------------------------------------------
 
 // qg[h] holds q[head_dim] followed by gate[head_dim].
@@ -1873,5 +1938,25 @@ int lcr_op_gdn_post(void *ctx, const float *gdn, const float *z, const float *no
     }
     lcr_gdn_post_kernel<<<n_heads, LCR_BLOCK_SIZE, 0, c->stream>>>(
         gdn, z, norm_w, y, head_dim, eps);
+    return cudaGetLastError() == cudaSuccess ? LCR_OK : LCR_ERR_CUDA;
+}
+
+int lcr_gpu_sample(void *ctx, const float *logits, int n, float temp,
+                   float top_p, unsigned int seed, int *out) {
+    if (!ctx || !logits || !out || n <= 0 || !(top_p >= 1.0f)) {
+        return LCR_ERR_ARG;
+    }
+    LcrContext *c = (LcrContext *)ctx;
+    if (cudaSetDevice(c->device) != cudaSuccess) {
+        return LCR_ERR_CUDA;
+    }
+    if (!(temp > 0.0f)) {
+        lcr_argmax_kernel<<<1, LCR_BLOCK_SIZE, 0, c->stream>>>(logits, n, out);
+        return cudaGetLastError() == cudaSuccess ? LCR_OK : LCR_ERR_CUDA;
+    }
+    lcr_sample_stats_kernel<<<1, LCR_BLOCK_SIZE, 0, c->stream>>>(
+        logits, n, temp, c->d_sample_max, c->d_sample_sum);
+    lcr_sample_scan_kernel<<<1, 1, 0, c->stream>>>(
+        logits, n, temp, c->d_sample_max, c->d_sample_sum, seed, out);
     return cudaGetLastError() == cudaSuccess ? LCR_OK : LCR_ERR_CUDA;
 }

@@ -81,6 +81,13 @@ int lcr_op_attn(void *ctx, const float *q, const float *k, const float *v,
                 int n_heads, int n_kv, int d, int seq_pos, int seq_cap, float scale);
 int lcr_op_argmax(void *ctx, const float *x, int n, int *out);
 
+/* Device-pointer sampling: temp <= 0 picks argmax, temp > 0 draws from
+ * softmax(logits / temp) with a seeded LCG. top_p < 1 is unsupported.
+ * All pointers are device pointers. Async on the context stream; call
+ * lcr_gpu_sync before reading out. */
+int lcr_gpu_sample(void *ctx, const float *logits, int n, float temp,
+                   float top_p, unsigned int seed, int *out);
+
 /* Fused per-head kernels. One launch covers all heads, no sync on return. */
 int lcr_op_split_qg(void *ctx, const float *qg, float *q, float *g,
                     int n_heads, int head_dim);

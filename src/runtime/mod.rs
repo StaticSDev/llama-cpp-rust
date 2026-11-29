@@ -4,6 +4,8 @@
 pub mod cuda;
 #[cfg(feature = "cuda")]
 pub mod gpu_graph;
+#[cfg(feature = "cuda")]
+pub mod gpu_sample;
 pub mod generate;
 pub mod loader;
 pub mod math;
