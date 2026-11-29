@@ -706,7 +706,8 @@ impl GpuWorkspace {
         cuda.op_argmax(self.logits, d.vocab, self.argmax.cast::<i32>())?;
         self.profile.finish(cuda)?;
         let mut next = 0i32;
-        cuda.sync()?;
+        // read_i32 issues cudaMemcpyAsync + cudaStreamSynchronize itself, so
+        // an explicit sync here would wait twice on the same stream.
         cuda.read_i32(self.argmax.cast_const().cast::<c_void>(), &mut next)?;
         Ok(next)
     }
@@ -724,8 +725,8 @@ impl GpuWorkspace {
             seed,
             out,
         )?;
-        self.cuda.sync()?;
         let mut next = 0i32;
+        // read_i32 already synchronizes the stream; no separate sync needed.
         self.cuda
             .read_i32(out.cast_const().cast::<c_void>(), &mut next)?;
         Ok(next)
@@ -1042,7 +1043,7 @@ impl GpuWorkspace {
 
         cuda.op_argmax(self.logits, d.vocab, self.argmax.cast::<i32>())?;
         let mut next = 0i32;
-        cuda.sync()?;
+        // read_i32 already synchronizes the stream; no separate sync needed.
         cuda.read_i32(self.argmax.cast_const().cast::<c_void>(), &mut next)?;
         Ok(next)
     }
