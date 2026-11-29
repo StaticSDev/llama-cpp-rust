@@ -10,8 +10,83 @@ use crate::runtime::types::{ModelParams, Weight, Weights};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
+use std::time::Instant;
 
 const PREFILL_CHUNK: usize = 16;
+
+const PHASES: usize = 6;
+
+/// Optional per-stage decode timings. Inactive unless `LCR_PROFILE` is set at
+/// workspace construction, in which case every mark issues a device sync.
+struct ForwardProfile {
+    enabled: bool,
+    totals: [f64; PHASES],
+    calls: u64,
+    current: usize,
+    last: Instant,
+}
+
+impl ForwardProfile {
+    fn new() -> Self {
+        Self {
+            enabled: std::env::var_os("LCR_PROFILE").is_some(),
+            totals: [0.0; PHASES],
+            calls: 0,
+            current: 0,
+            last: Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn begin(&mut self) {
+        if self.enabled {
+            self.current = 0;
+            self.last = Instant::now();
+        }
+    }
+
+    /// Close the current phase with a device sync, then switch to `phase`.
+    #[inline]
+    fn mark(&mut self, cuda: &CudaWeights, phase: usize) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        cuda.sync()?;
+        let now = Instant::now();
+        self.totals[self.current] += now.duration_since(self.last).as_secs_f64() * 1000.0;
+        self.current = phase;
+        self.last = now;
+        Ok(())
+    }
+
+    /// Close the final phase and record one decode call.
+    fn finish(&mut self, cuda: &CudaWeights) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        self.mark(cuda, 0)?;
+        self.calls += 1;
+        if self.calls % 32 == 0 {
+            self.report("step");
+        }
+        Ok(())
+    }
+
+    fn report(&self, label: &str) {
+        let n = self.calls.max(1) as f64;
+        let avg = |i: usize| self.totals[i] / n;
+        eprintln!(
+            "LCR_PROFILE {label} calls={} avg_ms embed_norm={:.3} attn_proj={:.3} conv_gdn={:.3} attn_kv={:.3} ffn={:.3} head={:.3}",
+            self.calls,
+            avg(0),
+            avg(1),
+            avg(2),
+            avg(3),
+            avg(4),
+            avg(5),
+        );
+    }
+}
 
 fn checked_mul(a: usize, b: usize, what: &str) -> Result<usize> {
     a.checked_mul(b)
@@ -143,6 +218,7 @@ pub struct GpuWorkspace {
     kvc_bytes: usize,
     rec_states: Vec<RecState>,
     full_states: Vec<FullState>,
+    profile: ForwardProfile,
 }
 
 impl GpuWorkspace {
@@ -437,6 +513,7 @@ impl GpuWorkspace {
             kvc_bytes: kvc_floats * std::mem::size_of::<f32>(),
             rec_states,
             full_states,
+            profile: ForwardProfile::new(),
         })
     }
 
@@ -472,6 +549,7 @@ impl GpuWorkspace {
             )));
         }
 
+        self.profile.begin();
         let cuda = &self.cuda;
         cuda.row_device(self.emb_idx, token, self.x)?;
 
@@ -479,6 +557,7 @@ impl GpuWorkspace {
         let mut fi = 0usize;
         for il in 0..d.n_layer {
             let layer = &self.layers[il];
+            self.profile.mark(cuda, 0)?;
             cuda.op_rmsnorm(
                 self.x,
                 layer.common.norm.cast::<f32>(),
@@ -486,6 +565,7 @@ impl GpuWorkspace {
                 d.n_embd,
                 self.eps,
             )?;
+            self.profile.mark(cuda, 1)?;
 
             if self.p.is_recurrent(il) {
                 let r = layer
@@ -504,6 +584,7 @@ impl GpuWorkspace {
                     self.beta_raw,
                     self.alpha_raw,
                 )?;
+                self.profile.mark(cuda, 2)?;
 
                 let hist_cur = state.hist[state.cur].cast::<f32>();
                 // The conv kernel shifts hist_cur in place; keep using that
@@ -551,6 +632,7 @@ impl GpuWorkspace {
                     .ok_or_else(|| Error::new("missing full-attention GPU layer"))?;
                 let state = &self.full_states[fi];
                 cuda.matvec3(f.q, f.k, f.v, self.norm, self.qkv, self.head_k, self.head_v)?;
+                self.profile.mark(cuda, 3)?;
                 cuda.zero(self.heads.cast::<c_void>(), d.head_bytes)?;
                 cuda.zero(self.gates.cast::<c_void>(), d.head_bytes)?;
                 cuda.op_split_qg(self.qkv, self.heads, self.gates, d.n_head, d.hd)?;
@@ -591,6 +673,7 @@ impl GpuWorkspace {
                 fi += 1;
             }
 
+            self.profile.mark(cuda, 4)?;
             cuda.op_add_rmsnorm(
                 self.x,
                 self.attn,
@@ -611,6 +694,7 @@ impl GpuWorkspace {
             cuda.op_add(self.x, self.ffn, d.n_embd)?;
         }
 
+        self.profile.mark(cuda, 5)?;
         cuda.op_rmsnorm(
             self.x,
             self.out_norm.cast::<f32>(),
@@ -620,6 +704,7 @@ impl GpuWorkspace {
         )?;
         cuda.matvec_device(self.emb_idx, self.h, self.logits)?;
         cuda.op_argmax(self.logits, d.vocab, self.argmax.cast::<i32>())?;
+        self.profile.finish(cuda)?;
         let mut next = 0i32;
         cuda.sync()?;
         cuda.read_i32(self.argmax.cast_const().cast::<c_void>(), &mut next)?;
@@ -965,6 +1050,9 @@ impl GpuWorkspace {
 
 impl Drop for GpuWorkspace {
     fn drop(&mut self) {
+        if self.profile.enabled && self.profile.calls > 0 {
+            self.profile.report("final");
+        }
         for &ptr in &self.buffers {
             unsafe { self.cuda.free_buf(ptr) };
         }
