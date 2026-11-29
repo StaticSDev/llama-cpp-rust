@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::json::{Item, Json};
@@ -14,61 +15,135 @@ const MAX_HEADERS: usize = 8 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_TOKENS: usize = 8192;
 
+/// The generation worker is the only thread that ever touches these weights.
+/// Raw CUDA buffer pointers inside the GPU workspace are not `Send` by type,
+/// but ownership is transferred once before the worker starts.
+struct SendWeights(Weights);
+unsafe impl Send for SendWeights {}
+
+enum GenKind {
+    Chat { streaming: bool },
+    OpenAi,
+}
+
 /// Serve `weights` on an already-bound listener until the process exits.
 ///
-/// One connection at a time: generation builds its own model state, so a
-/// shared `&Weights` needs no lock and no `Send + Sync` bound.
+/// Status and static files are answered on the accept loop. Generation is
+/// serialized in one worker thread so a long reply never blocks `/api/status`.
 pub fn serve(listener: TcpListener, weights: Weights, model_path: String, gpu: String) {
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                if let Err(err) = handle(&stream, &weights, &model_path, &gpu) {
-                    if !matches!(
-                        err.kind(),
-                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-                    ) {
-                        eprintln!("connection error: {err}");
-                    }
+    let (tx, rx) = mpsc::channel::<(TcpStream, Vec<u8>, GenKind, String)>();
+
+    let owned = SendWeights(weights);
+    std::thread::spawn(move || {
+        for (stream, body, kind, model) in rx {
+            let result = match kind {
+                GenKind::Chat { streaming } => {
+                    chat(&stream, &owned.0, &body, streaming)
+                }
+                GenKind::OpenAi => openai_chat(&stream, &owned.0, &body, &model),
+            };
+            if let Err(err) = result {
+                if !matches!(
+                    err.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ) {
+                    eprintln!("generation error: {err}");
                 }
             }
-            Err(err) => eprintln!("accept error: {err}"),
+        }
+    });
+
+    for incoming in listener.incoming() {
+        let stream = match incoming {
+            Ok(stream) => stream,
+            Err(err) => {
+                eprintln!("accept error: {err}");
+                continue;
+            }
+        };
+        let (method, path, body) = match read_request(&stream) {
+            Ok(request) => request,
+            Err(err) => {
+                if !matches!(err.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::TimedOut) {
+                    eprintln!("request error: {err}");
+                }
+                continue;
+            }
+        };
+
+        let result = match (method.as_str(), path.as_str()) {
+            ("GET", "/") => serve_file(&stream, "index.html", "text/html; charset=utf-8"),
+            ("GET", "/style.css") => serve_file(&stream, "style.css", "text/css; charset=utf-8"),
+            ("GET", "/app.js") => {
+                serve_file(&stream, "app.js", "application/javascript; charset=utf-8")
+            }
+            ("GET", "/api/status") => {
+                let json = Json::object_from(vec![
+                    Item::new("model", model_path.clone()),
+                    Item::new("ready", true),
+                    Item::new("gpu", gpu.clone()),
+                ]);
+                respond_json(&stream, "200 OK", &json)
+            }
+            ("GET", "/v1/models") => models(&stream, &model_path),
+            ("POST", "/api/chat") => {
+                match tx.send((stream, body, GenKind::Chat { streaming: false }, model_path.clone()))
+                {
+                    Ok(()) => Ok(()),
+                    Err(_) => Err(io::Error::new(io::ErrorKind::Other, "generation worker stopped")),
+                }
+            }
+            ("POST", "/api/chat/stream") => {
+                match tx.send((stream, body, GenKind::Chat { streaming: true }, model_path.clone()))
+                {
+                    Ok(()) => Ok(()),
+                    Err(_) => Err(io::Error::new(io::ErrorKind::Other, "generation worker stopped")),
+                }
+            }
+            ("POST", "/v1/chat/completions") => {
+                match tx.send((stream, body, GenKind::OpenAi, model_path.clone())) {
+                    Ok(()) => Ok(()),
+                    Err(_) => Err(io::Error::new(io::ErrorKind::Other, "generation worker stopped")),
+                }
+            }
+            _ => respond(
+                &stream,
+                "404 Not Found",
+                "text/plain; charset=utf-8",
+                b"Not Found\n",
+            ),
+        };
+        if let Err(err) = result {
+            if !matches!(err.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) {
+                eprintln!("connection error: {err}");
+            }
         }
     }
 }
 
-fn handle(
-    stream: &TcpStream,
-    weights: &Weights,
-    model_path: &str,
-    gpu: &str,
-) -> io::Result<()> {
+fn read_request(stream: &TcpStream) -> io::Result<(String, String, Vec<u8>)> {
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     let mut reader = BufReader::new(stream);
 
     let mut head = Vec::new();
     loop {
         if reader.read_until(b'\n', &mut head)? == 0 {
-            return Ok(());
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty request"));
         }
         if head.ends_with(b"\r\n\r\n") || head.ends_with(b"\n\n") {
             break;
         }
         if head.len() > MAX_HEADERS {
-            return respond(
-                stream,
-                "400 Bad Request",
-                "text/plain; charset=utf-8",
-                b"request headers too large\n",
-            );
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "headers too large"));
         }
     }
 
     let head = String::from_utf8_lossy(&head);
     let request_line = head.lines().next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
+    let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("");
-    let path = target.split('?').next().unwrap_or(target);
+    let path = target.split('?').next().unwrap_or(target).to_string();
 
     let mut content_length = 0usize;
     for line in head.lines().skip(1) {
@@ -79,34 +154,11 @@ fn handle(
         }
     }
     if content_length > MAX_BODY {
-        return respond(
-            stream,
-            "413 Payload Too Large",
-            "text/plain; charset=utf-8",
-            b"request body too large\n",
-        );
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "body too large"));
     }
     let mut body = vec![0u8; content_length];
     reader.read_exact(&mut body)?;
-
-    match (method, path) {
-        ("GET", "/") => serve_file(stream, "index.html", "text/html; charset=utf-8"),
-        ("GET", "/style.css") => serve_file(stream, "style.css", "text/css; charset=utf-8"),
-        ("GET", "/app.js") => serve_file(stream, "app.js", "application/javascript; charset=utf-8"),
-        ("GET", "/api/status") => {
-            let json = Json::object_from(vec![
-                Item::new("model", model_path),
-                Item::new("ready", true),
-                Item::new("gpu", gpu),
-            ]);
-            respond_json(stream, "200 OK", &json)
-        }
-        ("POST", "/api/chat") => chat(stream, weights, &body, false),
-        ("POST", "/api/chat/stream") => chat(stream, weights, &body, true),
-        ("GET", "/v1/models") => models(stream, model_path),
-        ("POST", "/v1/chat/completions") => openai_chat(stream, weights, &body, model_path),
-        _ => respond(stream, "404 Not Found", "text/plain; charset=utf-8", b"Not Found\n"),
-    }
+    Ok((method, path, body))
 }
 
 fn models(stream: &TcpStream, model_path: &str) -> io::Result<()> {

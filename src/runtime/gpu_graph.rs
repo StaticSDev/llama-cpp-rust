@@ -1049,6 +1049,10 @@ impl GpuWorkspace {
     }
 }
 
+/// All pointers are owned by one GPU context and accessed under the workspace
+/// mutex from the single generation worker.
+unsafe impl Send for GpuWorkspace {}
+
 impl Drop for GpuWorkspace {
     fn drop(&mut self) {
         if self.profile.enabled && self.profile.calls > 0 {
