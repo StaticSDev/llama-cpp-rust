@@ -105,7 +105,11 @@ pub fn generate_stream<F: FnMut(Event)>(
         }
     }
 
-    let formatted = format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n");
+    // Qwen3.5 with `enable_thinking=false` expects an already-closed empty
+    // reasoning block here; otherwise the model streams a long monologue.
+    let formatted = format!(
+        "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    );
     let prompt_tokens = w.vocab.tokenize(&formatted, true, true);
     let mut st = ModelState::new(w);
     let mut stats = Stats::default();
