@@ -177,8 +177,8 @@ fn models(stream: &TcpStream, model_path: &str) -> io::Result<()> {
     respond_json(stream, "200 OK", &json)
 }
 
-const THINK_DRAFT_TOKENS: usize = 64;
-const THINK_SUMMARY_CHARS: usize = 500;
+const THINK_DRAFT_TOKENS: usize = 96;
+const THINK_SUMMARY_CHARS: usize = 900;
 const THINK_CLOSE: &str = "</think>\n\n";
 
 /// Qwen3.5 never closes an open `<think>` block, so bound reasoning ourselves:
@@ -248,7 +248,11 @@ fn thinking_summary(draft: &str) -> String {
             boundary = Some(byte + c.len_utf8());
         }
     }
-    text[..boundary.unwrap_or(cut)].trim_end().to_string()
+    // Prefer a complete line over a mid-word sentence cut: reasoning drafts
+    // are mostly numbered lists, and a dangling bullet reads as truncation.
+    let line_end = text[..cut].rfind('\n').filter(|p| *p > cut / 2);
+    let end = line_end.or(boundary).unwrap_or(cut);
+    text[..end].trim_end().to_string()
 }
 
 fn openai_chat(
@@ -558,7 +562,7 @@ mod tests {
 
     #[test]
     fn thinking_summary_never_splits_utf8() {
-        let summary = thinking_summary(&format!("<think>\n{}", "ж".repeat(600)));
+        let summary = thinking_summary(&format!("<think>\n{}", "ж".repeat(1200)));
         assert_eq!(summary.chars().count(), THINK_SUMMARY_CHARS);
         assert!(summary.chars().all(|c| c == 'ж'));
     }

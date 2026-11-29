@@ -35,6 +35,7 @@
     tPrefill: $('t-prefill'),
     tGen: $('t-gen'),
     tSpeed: $('t-speed'),
+    tMs: $('t-ms'),
     tElapsed: $('t-elapsed'),
     tState: $('t-state'),
     tFinal: $('t-final'),
@@ -229,6 +230,9 @@
       : t.promptTokens > 0 ? t.promptTokens + ' tok' : '0 / 0 tok';
     el.tGen.textContent = t.tokens + ' tok';
     el.tSpeed.textContent = t.phase === 'idle' ? '— tok/s' : t.tokS.toFixed(1) + ' tok/s';
+    el.tMs.textContent = t.phase === 'idle' || t.tokS <= 0
+      ? '—'
+      : (1000 / t.tokS).toFixed(1);
     el.tElapsed.textContent = (t.elapsedMs / 1000).toFixed(1) + 's';
     el.tState.textContent = {
       idle: 'Idle', prefill: 'Prefill', decode: 'Generating', done: 'Done', error: 'Error',
