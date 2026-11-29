@@ -861,9 +861,9 @@
   function loadReasoning() {
     try {
       const raw = localStorage.getItem(REASONING_KEY);
-      return raw === null ? true : raw === '1';
+      return raw === null ? false : raw === '1';
     } catch (_) {
-      return true;
+      return false;
     }
   }
 

@@ -101,14 +101,11 @@ pub fn generate_stream<F: FnMut(Event)>(
     generate_stream_with_reasoning(w, prompt, n_predict, temp, top_p, false, on_event)
 }
 
-/// Max generated tokens before an unclosed Qwen3.5 thinking block is closed.
-const THINK_TOKEN_LIMIT: usize = 192;
 const THINK_START: &str = "<think>\n";
-const THINK_END: &str = "</think>\n\n";
 const THINK_END_TAG: &str = "</think>";
 
 /// As [`generate_stream`], but `reasoning=true` opens the Qwen3.5 thinking
-/// block and bounds it at [`THINK_TOKEN_LIMIT`] generated tokens.
+/// block and lets the model close it naturally.
 ///
 /// The returned text keeps the thinking tags so callers can split it.
 pub fn generate_stream_with_reasoning<F: FnMut(Event)>(
@@ -193,11 +190,7 @@ pub fn generate_stream_with_reasoning<F: FnMut(Event)>(
         on_event(Event::Token(THINK_START));
     }
     let gen_start = Instant::now();
-    let mut generated = 0usize;
     let mut thinking = reasoning;
-    // Set after a synthetic close: suppress the model's own `</think>` text.
-    let mut suppress_close = false;
-    let mut suppress_buf = String::new();
 
     for _ in 0..n_predict {
         let tok = candidate;
@@ -207,55 +200,19 @@ pub fn generate_stream_with_reasoning<F: FnMut(Event)>(
         }
 
         let id = tok as usize;
-        if id < w.vocab.n_tokens() as usize && !w.vocab.is_control(tok) && !w.vocab.is_unknown(tok)
-        {
+        if id < w.vocab.n_tokens() as usize && !w.vocab.is_control(tok) && !w.vocab.is_unknown(tok) {
             let piece = w.vocab.token_to_piece_cached(tok);
             if !piece.is_empty() {
-                if suppress_close {
-                    suppress_buf.push_str(piece);
-                    if suppress_buf.len() < THINK_END_TAG.len() {
-                        if THINK_END_TAG.starts_with(suppress_buf.as_str()) {
-                            // Partial close tag: hold it until it resolves.
-                        } else {
-                            let flush = std::mem::take(&mut suppress_buf);
-                            out.push_str(&flush);
-                            on_event(Event::Token(&flush));
-                            suppress_close = false;
-                        }
-                    } else if let Some(rest) = suppress_buf.strip_prefix(THINK_END_TAG) {
-                        if !rest.is_empty() {
-                            out.push_str(rest);
-                            on_event(Event::Token(rest));
-                        }
-                        suppress_buf.clear();
-                        suppress_close = false;
-                    } else {
-                        let flush = std::mem::take(&mut suppress_buf);
-                        out.push_str(&flush);
-                        on_event(Event::Token(&flush));
-                        suppress_close = false;
-                    }
-                } else {
-                    out.push_str(piece);
-                    on_event(Event::Token(piece));
-                    if thinking && out.contains(THINK_END_TAG) {
-                        thinking = false;
-                    }
+                out.push_str(piece);
+                on_event(Event::Token(piece));
+                if thinking && out.contains(THINK_END_TAG) {
+                    thinking = false;
                 }
             }
         }
 
-        generated += 1;
         stats.tokens += 1;
         stats.gen_ms = gen_start.elapsed().as_millis();
-
-        if thinking && generated == THINK_TOKEN_LIMIT {
-            out.push_str(THINK_END);
-            on_event(Event::Token(THINK_END));
-            thinking = false;
-            suppress_close = true;
-        }
-
         candidate = next_token(w, &mut st, tok)?;
     }
 
