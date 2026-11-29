@@ -168,6 +168,219 @@ __device__ __forceinline__ float lcr_dequant_at(int type, const uint8_t *row, in
     }
 }
 
+// --- DP4A int8 matvec for K quants ------------------------------------------
+// x is quantized once per matvec call into signed int8 with one scale per 32
+// elements. Four int8 products are then computed by a single __dp4a. ggml's
+// float block scales/minimums are applied once per 4 elements in float, so
+// the dequant layout stays exact and only x carries quantization error.
+
+#ifndef LCR_DP4A_TERMS
+#define LCR_DP4A_TERMS 1  // set to 2 for a two-term (hi+residual) x encoding
+#endif
+
+__global__ void lcr_quantize_x_kernel(const float * __restrict__ x, int n,
+                                      int8_t * __restrict__ xq,
+                                      int8_t * __restrict__ xrq,
+                                      float * __restrict__ scales) {
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nb = (n + 31) >> 5;
+    for (int b = wid; b < nb; b += LCR_BLOCK_SIZE / 32) {
+        const int base = b * 32;
+        const float v0 = (base + lane < n) ? __ldg(x + base + lane) : 0.0f;
+        float mx = fabsf(v0);
+        for (int s = 16; s > 0; s >>= 1) {
+            mx = fmaxf(mx, __shfl_down_sync(0xFFFFFFFFu, mx, s));
+        }
+        mx = __shfl_sync(0xFFFFFFFFu, mx, 0);
+        const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+        if (lane == 0) {
+            scales[b] = mx > 0.0f ? (mx / 127.0f) : 1.0f;
+        }
+        if (base + lane < n) {
+            const float qf = v0 * inv;
+            const int qi = __float2int_rn(qf);
+            xq[base + lane] = (int8_t)max(-127, min(127, qi));
+#if LCR_DP4A_TERMS > 1
+            const float rf = (qf - (float)qi) * 128.0f;
+            const int ri = __float2int_rn(rf);
+            xrq[base + lane] = (int8_t)max(-127, min(127, ri));
+#else
+            (void)xrq;
+#endif
+        }
+    }
+}
+
+// One warp owns one row. Data layout per 256-element quant block matches the
+// float kernels; each lane still holds 8 elements per block (Q4/Q5) or 8
+// elements per block (Q6), but the dot product is four __dp4a instead of
+// dozens of float dequant ops.
+__device__ __forceinline__ float lcr_mv_q4_k_dp4a(const uint8_t * __restrict__ row,
+                                                  int in, const int8_t * __restrict__ xq,
+                                                  const int8_t * __restrict__ xrq,
+                                                  const float * __restrict__ xs,
+                                                  int lane) {
+    const int blocks = in >> 8;
+    float sum = 0.0f;
+    for (int b = 0; b < blocks; ++b) {
+        const LcrBlockQ4_K *blk =
+            (const LcrBlockQ4_K *)(row + (size_t)b * sizeof(LcrBlockQ4_K));
+        const uint32_t md = __ldg((const uint32_t *)&blk->dm);
+        const float dall = lcr_half2float((uint16_t)md);
+        const float dmin = lcr_half2float((uint16_t)(md >> 16));
+        const int gbase = lane >> 3;
+        float acc = 0.0f;
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const int g = gbase + t * 4;
+            const int is = 2 * (g >> 1) + (g & 1);
+            float d = 0.0f, dm = 0.0f;
+            if ((lane & 7) == 0) {
+                uint8_t sc, m;
+                lcr_get_scale_min_k4(is, blk->scales, sc, m);
+                d = dall * (float)sc;
+                dm = dmin * (float)m;
+            }
+            d = __shfl_sync(0xFFFFFFFFu, d, 0, 8);
+            dm = __shfl_sync(0xFFFFFFFFu, dm, 0, 8);
+            const uint32_t word = __ldg((const uint32_t *)
+                (blk->qs + 32 * (g >> 1) + 4 * (lane & 7)));
+            const int32_t qp = (g & 1) ? (int32_t)((word >> 4) & 0x0F0F0F0Fu)
+                                       : (int32_t)(word & 0x0F0F0F0Fu);
+            const int n0 = b * LCR_QK_K + g * 32 + 4 * (lane & 7);
+            const int32_t xp = __ldg((const int32_t *)(xq + n0));
+            const float xs0 = __ldg(xs + (b * 8 + g));
+            const int dot = __dp4a(qp, xp, 0);
+#if LCR_DP4A_TERMS > 1
+            const int32_t xrp = __ldg((const int32_t *)(xrq + n0));
+            const int dotr = __dp4a(qp, xrp, 0);
+            const int sumx = __dp4a(xp, 0x01010101, 0);
+            const int sumxr = __dp4a(xrp, 0x01010101, 0);
+            acc += xs0 * (d * ((float)dot + (float)dotr * (1.0f / 128.0f)) -
+                          dm * ((float)sumx + (float)sumxr * (1.0f / 128.0f)));
+#else
+            const int sumx = __dp4a(xp, 0x01010101, 0);
+            acc += xs0 * (d * (float)dot - dm * (float)sumx);
+#endif
+        }
+        sum += acc;
+    }
+    return sum;
+}
+
+__device__ __forceinline__ float lcr_mv_q5_k_dp4a(const uint8_t * __restrict__ row,
+                                                  int in, const int8_t * __restrict__ xq,
+                                                  const int8_t * __restrict__ xrq,
+                                                  const float * __restrict__ xs,
+                                                  int lane) {
+    const int blocks = in >> 8;
+    float sum = 0.0f;
+    for (int b = 0; b < blocks; ++b) {
+        const LcrBlockQ5_K *blk =
+            (const LcrBlockQ5_K *)(row + (size_t)b * sizeof(LcrBlockQ5_K));
+        const uint32_t md = __ldg((const uint32_t *)&blk->dm);
+        const float dall = lcr_half2float((uint16_t)md);
+        const float dmin = lcr_half2float((uint16_t)(md >> 16));
+        const int gbase = lane >> 3;
+        float acc = 0.0f;
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const int g = gbase + t * 4;
+            float d = 0.0f, dm = 0.0f;
+            if ((lane & 7) == 0) {
+                uint8_t sc, m;
+                lcr_get_scale_min_k4(g, blk->scales, sc, m);
+                d = dall * (float)sc;
+                dm = dmin * (float)m;
+            }
+            d = __shfl_sync(0xFFFFFFFFu, d, 0, 8);
+            dm = __shfl_sync(0xFFFFFFFFu, dm, 0, 8);
+            const uint32_t word = __ldg((const uint32_t *)
+                (blk->qs + 32 * (g >> 1) + 4 * (lane & 7)));
+            const uint32_t qhw = __ldg((const uint32_t *)
+                (blk->qh + 4 * (lane & 7)));
+            const uint32_t lo = (g & 1) ? ((word >> 4) & 0x0F0F0F0Fu)
+                                        : (word & 0x0F0F0F0Fu);
+            const int32_t qp = (int32_t)(lo | (((qhw >> g) & 0x01010101u) << 4));
+            const int n0 = b * LCR_QK_K + g * 32 + 4 * (lane & 7);
+            const int32_t xp = __ldg((const int32_t *)(xq + n0));
+            const float xs0 = __ldg(xs + (b * 8 + g));
+            const int dot = __dp4a(qp, xp, 0);
+#if LCR_DP4A_TERMS > 1
+            const int32_t xrp = __ldg((const int32_t *)(xrq + n0));
+            const int dotr = __dp4a(qp, xrp, 0);
+            const int sumx = __dp4a(xp, 0x01010101, 0);
+            const int sumxr = __dp4a(xrp, 0x01010101, 0);
+            acc += xs0 * (d * ((float)dot + (float)dotr * (1.0f / 128.0f)) -
+                          dm * ((float)sumx + (float)sumxr * (1.0f / 128.0f)));
+#else
+            const int sumx = __dp4a(xp, 0x01010101, 0);
+            acc += xs0 * (d * (float)dot - dm * (float)sumx);
+#endif
+        }
+        sum += acc;
+    }
+    return sum;
+}
+
+__device__ __forceinline__ float lcr_mv_q6_k_dp4a(const uint8_t * __restrict__ row,
+                                                  int in, const int8_t * __restrict__ xq,
+                                                  const int8_t * __restrict__ xrq,
+                                                  const float * __restrict__ xs,
+                                                  int lane) {
+    const int blocks = in >> 8;
+    float sum = 0.0f;
+    for (int b = 0; b < blocks; ++b) {
+        const LcrBlockQ6_K *blk =
+            (const LcrBlockQ6_K *)(row + (size_t)b * sizeof(LcrBlockQ6_K));
+        const float d = lcr_half2float(__ldg(&blk->d));
+        const int gbase = lane >> 3;
+        float acc = 0.0f;
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const int g = gbase + t * 4;
+            const int ip = g >> 2;
+            const int group = g & 3;
+            const int is0 = 8 * ip + 2 * group;
+            float s0 = 0.0f, s1 = 0.0f;
+            if ((lane & 7) == 0) {
+                const uint16_t ss = __ldg((const uint16_t *)(blk->scales + is0));
+                s0 = (float)(int8_t)ss;
+                s1 = (float)(int8_t)(ss >> 8);
+            }
+            s0 = __shfl_sync(0xFFFFFFFFu, s0, 0, 8);
+            s1 = __shfl_sync(0xFFFFFFFFu, s1, 0, 8);
+            const uint16_t *qlp = (const uint16_t *)
+                (blk->ql + 64 * ip + 32 * (group & 1) + 4 * (lane & 7));
+            const uint16_t *qhp = (const uint16_t *)
+                (blk->qh + 32 * ip + 4 * (lane & 7));
+            const uint32_t qlw = (uint32_t)__ldg(qlp) | ((uint32_t)__ldg(qlp + 1) << 16);
+            const uint32_t qhw = (uint32_t)__ldg(qhp) | ((uint32_t)__ldg(qhp + 1) << 16);
+            const uint32_t lo = (group & 2) ? ((qlw >> 4) & 0x0F0F0F0Fu)
+                                            : (qlw & 0x0F0F0F0Fu);
+            // Packed q bytes are 0..63; signed q = packed - 32. Subtracting
+            // 0x20202020 as one int32 would borrow across byte lanes, so fold
+            // the -32 into the dot product using sum(x) instead.
+            const int32_t qp = (int32_t)(lo | (((qhw >> (2 * group)) & 0x03030303u) << 4));
+            const int n0 = b * LCR_QK_K + g * 32 + 4 * (lane & 7);
+            const int32_t xp = __ldg((const int32_t *)(xq + n0));
+            const float xs0 = __ldg(xs + (b * 8 + g));
+            const float sc = ((lane & 7) < 4) ? s0 : s1;
+            const int dot = __dp4a(qp, xp, 0) - 32 * __dp4a(xp, 0x01010101, 0);
+#if LCR_DP4A_TERMS > 1
+            const int32_t xrp = __ldg((const int32_t *)(xrq + n0));
+            const int dotr = __dp4a(qp, xrp, 0) - 32 * __dp4a(xrp, 0x01010101, 0);
+            acc += xs0 * d * sc * ((float)dot + (float)dotr * (1.0f / 128.0f));
+#else
+            acc += xs0 * d * sc * (float)dot;
+#endif
+        }
+        sum += acc;
+    }
+    return sum;
+}
+
 // --- type-specialized matvec kernels ----------------------------------------
 // One warp per output row; a CTA covers LCR_MV_BLOCK/32 rows. Each warp walks
 // every quant block of its row and reduces with shuffles only: no shared
@@ -573,24 +786,85 @@ __global__ void lcr_matvec_q6_k(const uint8_t * __restrict__ blob, int in,
     lcr_matvec_reduce(sum, out, row);
 }
 
+// DP4A variants: same grid/block geometry as the float kernels above.
+__global__ void lcr_matvec_q4_k_dp4a(const uint8_t * __restrict__ blob, int in,
+                                     const int8_t * __restrict__ xq,
+                                     const int8_t * __restrict__ xrq,
+                                     const float * __restrict__ xs,
+                                     float * __restrict__ out, int64_t offset,
+                                     size_t row_bytes, unsigned int nrows) {
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const int row = blockIdx.x * (LCR_MV_BLOCK / 32) + wid;
+    if (row >= (int)nrows) return;
+    const float sum = lcr_mv_q4_k_dp4a(blob + offset + (size_t)row * row_bytes,
+                                       in, xq, xrq, xs, lane);
+    lcr_matvec_reduce(sum, out, row);
+}
+
+__global__ void lcr_matvec_q5_k_dp4a(const uint8_t * __restrict__ blob, int in,
+                                     const int8_t * __restrict__ xq,
+                                     const int8_t * __restrict__ xrq,
+                                     const float * __restrict__ xs,
+                                     float * __restrict__ out, int64_t offset,
+                                     size_t row_bytes, unsigned int nrows) {
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const int row = blockIdx.x * (LCR_MV_BLOCK / 32) + wid;
+    if (row >= (int)nrows) return;
+    const float sum = lcr_mv_q5_k_dp4a(blob + offset + (size_t)row * row_bytes,
+                                       in, xq, xrq, xs, lane);
+    lcr_matvec_reduce(sum, out, row);
+}
+
+__global__ void lcr_matvec_q6_k_dp4a(const uint8_t * __restrict__ blob, int in,
+                                     const int8_t * __restrict__ xq,
+                                     const int8_t * __restrict__ xrq,
+                                     const float * __restrict__ xs,
+                                     float * __restrict__ out, int64_t offset,
+                                     size_t row_bytes, unsigned int nrows) {
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const int row = blockIdx.x * (LCR_MV_BLOCK / 32) + wid;
+    if (row >= (int)nrows) return;
+    const float sum = lcr_mv_q6_k_dp4a(blob + offset + (size_t)row * row_bytes,
+                                       in, xq, xrq, xs, lane);
+    lcr_matvec_reduce(sum, out, row);
+}
+
 // One switch per launch, never per element. Type is validated by caller.
 static void lcr_launch_matvec(cudaStream_t stream, const uint8_t *blob, int type,
                               int in, const float *x, float *out,
-                              int64_t offset, size_t row_bytes, unsigned int rows) {
+                              int64_t offset, size_t row_bytes, unsigned int rows,
+                              const int8_t *xq, const int8_t *xrq,
+                              const float *xs) {
+    const dim3 grid((rows + LCR_MV_BLOCK / 32 - 1) / (LCR_MV_BLOCK / 32));
 #define LCR_MV_LAUNCH(kernel) \
-    kernel<<<(rows + LCR_MV_BLOCK / 32 - 1) / (LCR_MV_BLOCK / 32), \
-             LCR_MV_BLOCK, 0, stream>>>(blob, in, x, out, offset, row_bytes, rows)
+    kernel<<<grid, LCR_MV_BLOCK, 0, stream>>>(blob, in, x, out, offset, row_bytes, rows)
+#define LCR_MV_LAUNCH_Q(kernel) \
+    kernel<<<grid, LCR_MV_BLOCK, 0, stream>>>(blob, in, xq, xrq, xs, out, \
+                                             offset, row_bytes, rows)
     switch (type) {
     case LCR_F32:  LCR_MV_LAUNCH(lcr_matvec_f32);  break;
     case LCR_F16:  LCR_MV_LAUNCH(lcr_matvec_f16);  break;
     case LCR_Q8_0: LCR_MV_LAUNCH(lcr_matvec_q8_0); break;
-    case LCR_Q4_K: LCR_MV_LAUNCH(lcr_matvec_q4_k); break;
-    case LCR_Q5_K: LCR_MV_LAUNCH(lcr_matvec_q5_k); break;
-    case LCR_Q6_K: LCR_MV_LAUNCH(lcr_matvec_q6_k); break;
+    case LCR_Q4_K: LCR_MV_LAUNCH_Q(lcr_matvec_q4_k_dp4a); break;
+    case LCR_Q5_K: LCR_MV_LAUNCH_Q(lcr_matvec_q5_k_dp4a); break;
+    case LCR_Q6_K: LCR_MV_LAUNCH_Q(lcr_matvec_q6_k_dp4a); break;
     case LCR_BF16: LCR_MV_LAUNCH(lcr_matvec_bf16); break;
     default: break;
     }
+#undef LCR_MV_LAUNCH_Q
 #undef LCR_MV_LAUNCH
+}
+
+static void lcr_quantize_x(cudaStream_t stream, const float *x, int in,
+                           int8_t *xq, int8_t *xrq, float *xs) {
+    lcr_quantize_x_kernel<<<1, LCR_BLOCK_SIZE, 0, stream>>>(x, in, xq, xrq, xs);
+}
+
+static bool lcr_type_needs_q(int type) {
+    return type == LCR_Q4_K || type == LCR_Q5_K || type == LCR_Q6_K;
 }
 
 __global__ void lcr_row_kernel(const uint8_t *blob, int type, int in, float *out,
@@ -613,6 +887,9 @@ struct LcrContext {
     int count;
     float *d_sample_max; /* sampling scratch, allocated once at init */
     float *d_sample_sum;
+    int8_t *d_xq;    /* int8 activations for DP4A matvec, sized at upload */
+    int8_t *d_xrq;   /* residual int8 activations (LCR_DP4A_TERMS > 1) */
+    float *d_xscale; /* one scale per 32 activations */
 };
 
 // GGML row size: bytes = in / block_size * block_bytes.
@@ -642,26 +919,42 @@ __host__ __device__ __forceinline__ static int lcr_row_bytes(int type, int64_t i
 // local-memory spills and roughly halved matvec throughput.
 template <int T>
 __device__ __forceinline__ float lcr_mv_typed(const uint8_t *row, int in,
-                                              const float *x, int lane);
+                                              const float *x, const int8_t *xq,
+                                              const int8_t *xrq, const float *xs,
+                                              int lane);
 
 #define LCR_MV_TYPED(t, fn)                                                    \
     template <>                                                                \
     __device__ __forceinline__ float lcr_mv_typed<t>(                          \
-        const uint8_t *row, int in, const float *x, int lane) {                \
+        const uint8_t *row, int in, const float *x, const int8_t *xq,          \
+        const int8_t *xrq, const float *xs, int lane) {                        \
+        (void)xq; (void)xrq; (void)xs;                                         \
         return fn(row, in, x, lane);                                           \
+    }
+#define LCR_MV_TYPED_Q(t, fn)                                                  \
+    template <>                                                                \
+    __device__ __forceinline__ float lcr_mv_typed<t>(                          \
+        const uint8_t *row, int in, const float *x, const int8_t *xq,          \
+        const int8_t *xrq, const float *xs, int lane) {                        \
+        (void)x;                                                               \
+        return fn(row, in, xq, xrq, xs, lane);                                 \
     }
 LCR_MV_TYPED(LCR_F32, lcr_mv_f32)
 LCR_MV_TYPED(LCR_F16, lcr_mv_f16)
 LCR_MV_TYPED(LCR_Q8_0, lcr_mv_q8_0)
-LCR_MV_TYPED(LCR_Q4_K, lcr_mv_q4_k)
-LCR_MV_TYPED(LCR_Q5_K, lcr_mv_q5_k)
-LCR_MV_TYPED(LCR_Q6_K, lcr_mv_q6_k)
+LCR_MV_TYPED_Q(LCR_Q4_K, lcr_mv_q4_k_dp4a)
+LCR_MV_TYPED_Q(LCR_Q5_K, lcr_mv_q5_k_dp4a)
+LCR_MV_TYPED_Q(LCR_Q6_K, lcr_mv_q6_k_dp4a)
 LCR_MV_TYPED(LCR_BF16, lcr_mv_bf16)
+#undef LCR_MV_TYPED_Q
 #undef LCR_MV_TYPED
 
 template <int T>
 __global__ void lcr_group_matvec_kernel(const uint8_t * __restrict__ blob,
                                          const float * __restrict__ x,
+                                         const int8_t * __restrict__ xq,
+                                         const int8_t * __restrict__ xrq,
+                                         const float * __restrict__ xs,
                                          int64_t o0, int64_t o1, int64_t o2, int64_t o3,
                                          int i0, int i1, int i2, int i3,
                                          int r0, int r1, int r2, int r3,
@@ -680,7 +973,8 @@ __global__ void lcr_group_matvec_kernel(const uint8_t * __restrict__ blob,
     if (row >= rows) return;
     size_t rb = 0;
     lcr_row_bytes(T, inc, &rb);
-    const float sum = lcr_mv_typed<T>(blob + offset + (size_t)row * rb, inc, x, lane);
+    const float sum = lcr_mv_typed<T>(blob + offset + (size_t)row * rb, inc,
+                                      x, xq, xrq, xs, lane);
     lcr_matvec_reduce(sum, out, row);
 }
 
@@ -695,7 +989,9 @@ struct LcrSlotMeta {
 
 template <int T>
 static void lcr_launch_group_type(cudaStream_t stream, const uint8_t *blob,
-                                   const float *x, const LcrSlotMeta *group,
+                                   const float *x, const int8_t *xq,
+                                   const int8_t *xrq, const float *xs,
+                                   const LcrSlotMeta *group,
                                    int ngroup, int max_rows) {
     int64_t o[4] = {0, 0, 0, 0};
     int inc[4] = {0, 0, 0, 0};
@@ -707,13 +1003,14 @@ static void lcr_launch_group_type(cudaStream_t stream, const uint8_t *blob,
     }
     const dim3 grid((max_rows + LCR_MV_BLOCK / 32 - 1) / (LCR_MV_BLOCK / 32), ngroup);
     lcr_group_matvec_kernel<T><<<grid, LCR_MV_BLOCK, 0, stream>>>(
-        blob, x, o[0], o[1], o[2], o[3], inc[0], inc[1], inc[2], inc[3],
+        blob, x, xq, xrq, xs, o[0], o[1], o[2], o[3], inc[0], inc[1], inc[2], inc[3],
         rows[0], rows[1], rows[2], rows[3], p[0], p[1], p[2], p[3]);
 }
 
 #define LCR_GROUP_TYPE_CASE(t)                                                  \
     case t:                                                                      \
         lcr_launch_group_type<t>(c->stream, (const uint8_t *)c->d_blob, x,       \
+                                 c->d_xq, c->d_xrq, c->d_xscale,                \
                                  group, ngroup, group_max);                     \
         break;
 
@@ -743,6 +1040,15 @@ static int lcr_matvec_group(void *ctx, const int *indices, const float *x,
     }
     if (cudaSetDevice(c->device) != cudaSuccess) {
         return LCR_ERR_CUDA;
+    }
+    int max_in = 0;
+    bool needs_q = false;
+    for (int j = 0; j < N; ++j) {
+        if (slots[j].in > max_in) max_in = slots[j].in;
+        if (lcr_type_needs_q(slots[j].type)) needs_q = true;
+    }
+    if (needs_q) {
+        lcr_quantize_x(c->stream, x, max_in, c->d_xq, c->d_xrq, c->d_xscale);
     }
     int used[N] = {0};
     for (int i = 0; i < N; ++i) {
@@ -800,6 +1106,9 @@ static void lcr_release_device(LcrContext *c) {
     free(c->metas);
     c->metas = NULL;
     if (c->d_metas) { cudaFree(c->d_metas); c->d_metas = NULL; }
+    if (c->d_xq) { cudaFree(c->d_xq); c->d_xq = NULL; }
+    if (c->d_xrq) { cudaFree(c->d_xrq); c->d_xrq = NULL; }
+    if (c->d_xscale) { cudaFree(c->d_xscale); c->d_xscale = NULL; }
     c->count = 0;
 }
 
@@ -919,6 +1228,23 @@ int lcr_gpu_upload(void *ctx, const void *blob, size_t bytes,
         free(host_metas);
         return LCR_ERR_CUDA;
     }
+    int8_t *d_xq = NULL;
+    int8_t *d_xrq = NULL;
+    float *d_xscale = NULL;
+    const size_t nscale = (max_in + 31) / 32;
+    if (cudaMalloc(&d_xq, max_in) != cudaSuccess ||
+        cudaMalloc(&d_xrq, max_in) != cudaSuccess ||
+        cudaMalloc(&d_xscale, nscale * sizeof(float)) != cudaSuccess) {
+        if (d_xq) cudaFree(d_xq);
+        if (d_xrq) cudaFree(d_xrq);
+        if (d_xscale) cudaFree(d_xscale);
+        if (d_blob) cudaFree(d_blob);
+        if (d_x) cudaFree(d_x);
+        if (d_y) cudaFree(d_y);
+        if (d_metas) cudaFree(d_metas);
+        free(host_metas);
+        return LCR_ERR_CUDA;
+    }
     if (cudaMemcpyAsync(d_blob, blob, bytes, cudaMemcpyHostToDevice, c->stream) != cudaSuccess ||
         cudaMemcpyAsync(d_metas, host_metas, (size_t)count * sizeof(LcrWeightMeta),
                         cudaMemcpyHostToDevice, c->stream) != cudaSuccess) {
@@ -926,6 +1252,9 @@ int lcr_gpu_upload(void *ctx, const void *blob, size_t bytes,
         cudaFree(d_x);
         cudaFree(d_y);
         cudaFree(d_metas);
+        cudaFree(d_xq);
+        cudaFree(d_xrq);
+        cudaFree(d_xscale);
         free(host_metas);
         return LCR_ERR_CUDA;
     }
@@ -936,6 +1265,9 @@ int lcr_gpu_upload(void *ctx, const void *blob, size_t bytes,
     c->d_y = d_y;
     c->metas = host_metas;
     c->d_metas = d_metas;
+    c->d_xq = d_xq;
+    c->d_xrq = d_xrq;
+    c->d_xscale = d_xscale;
     c->count = count;
     return LCR_OK;
 }
@@ -965,8 +1297,12 @@ int lcr_gpu_matvec(void *ctx, int index, const float *x, float *out) {
                         c->stream) != cudaSuccess) {
         return LCR_ERR_CUDA;
     }
+    if (lcr_type_needs_q(m->type)) {
+        lcr_quantize_x(c->stream, c->d_x, (int)m->in, c->d_xq, c->d_xrq, c->d_xscale);
+    }
     lcr_launch_matvec(c->stream, (const uint8_t *)c->d_blob, m->type, (int)m->in,
-                      c->d_x, c->d_y, m->offset, rb, (unsigned int)no);
+                      c->d_x, c->d_y, m->offset, rb, (unsigned int)no,
+                      c->d_xq, c->d_xrq, c->d_xscale);
     if (cudaGetLastError() != cudaSuccess) {
         return LCR_ERR_CUDA;
     }
@@ -1609,8 +1945,12 @@ int lcr_gpu_matvec_device(void *ctx, int index, const float *x, float *out) {
         return rc;
     }
     size_t no = (size_t)m->out;
+    if (lcr_type_needs_q(m->type)) {
+        lcr_quantize_x(c->stream, x, (int)m->in, c->d_xq, c->d_xrq, c->d_xscale);
+    }
     lcr_launch_matvec(c->stream, (const uint8_t *)c->d_blob, m->type, (int)m->in,
-                      x, out, m->offset, rb, (unsigned int)no);
+                      x, out, m->offset, rb, (unsigned int)no,
+                      c->d_xq, c->d_xrq, c->d_xscale);
     if (cudaGetLastError() != cudaSuccess) {
         return LCR_ERR_CUDA;
     }
