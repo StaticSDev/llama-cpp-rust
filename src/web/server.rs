@@ -205,13 +205,12 @@ fn generate_with_reasoning<F: FnMut(Event)>(
         temp,
         top_p,
         true,
-        |event| {
-            if let Event::Token(text) = event {
-                on_event(Event::Token(text));
-            }
+        |_event| {
+            // Keep the raw draft private; only the trimmed summary is shown.
         },
     )?;
     let summary = thinking_summary(&draft);
+    on_event(Event::Token(&summary));
     on_event(Event::Token(THINK_CLOSE));
 
     let (answer, answer_stats) = generate_stream(w, prompt, n, temp, top_p, &mut on_event)?;
@@ -250,7 +249,7 @@ fn thinking_summary(draft: &str) -> String {
     }
     // Prefer a complete line over a mid-word sentence cut: reasoning drafts
     // are mostly numbered lists, and a dangling bullet reads as truncation.
-    let line_end = text[..cut].rfind('\n').filter(|p| *p > cut / 2);
+    let line_end = text[..cut].rfind('\n');
     let end = line_end.or(boundary).unwrap_or(cut);
     text[..end].trim_end().to_string()
 }
