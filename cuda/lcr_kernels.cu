@@ -636,60 +636,98 @@ __host__ __device__ __forceinline__ static int lcr_row_bytes(int type, int64_t i
     return LCR_OK;
 }
 
-// --- grouped matvec: 2/3/4 weights sharing one activation, one launch -------
-// Metadata lives in c->d_metas (device mirror of c->metas). Each CTA in the
-// y dimension handles one selected weight; x covers rows of the largest
-// selected weight, and CTAs past a weight's out feature count exit at once.
-template <int N>
-struct LcrGroupArgs {
-    int idx[N];
-    float *out[N];
-};
+// --- grouped matvec: 2/3/4 weights sharing one activation -------------------
+// Host resolves metadata once and launches one compile-time type-specialized
+// kernel per distinct GGML type. A generic device-side type switch forced
+// local-memory spills and roughly halved matvec throughput.
+template <int T>
+__device__ __forceinline__ float lcr_mv_typed(const uint8_t *row, int in,
+                                              const float *x, int lane);
 
-__device__ __forceinline__ float lcr_mv_core(int type, const uint8_t *row, int in,
-                                             const float *x, int lane) {
-    switch (type) {
-    case LCR_F32:  return lcr_mv_f32(row, in, x, lane);
-    case LCR_F16:  return lcr_mv_f16(row, in, x, lane);
-    case LCR_Q8_0: return lcr_mv_q8_0(row, in, x, lane);
-    case LCR_Q4_K: return lcr_mv_q4_k(row, in, x, lane);
-    case LCR_Q5_K: return lcr_mv_q5_k(row, in, x, lane);
-    case LCR_Q6_K: return lcr_mv_q6_k(row, in, x, lane);
-    case LCR_BF16: return lcr_mv_bf16(row, in, x, lane);
-    default:       return 0.0f;
+#define LCR_MV_TYPED(t, fn)                                                    \
+    template <>                                                                \
+    __device__ __forceinline__ float lcr_mv_typed<t>(                          \
+        const uint8_t *row, int in, const float *x, int lane) {                \
+        return fn(row, in, x, lane);                                           \
     }
-}
+LCR_MV_TYPED(LCR_F32, lcr_mv_f32)
+LCR_MV_TYPED(LCR_F16, lcr_mv_f16)
+LCR_MV_TYPED(LCR_Q8_0, lcr_mv_q8_0)
+LCR_MV_TYPED(LCR_Q4_K, lcr_mv_q4_k)
+LCR_MV_TYPED(LCR_Q5_K, lcr_mv_q5_k)
+LCR_MV_TYPED(LCR_Q6_K, lcr_mv_q6_k)
+LCR_MV_TYPED(LCR_BF16, lcr_mv_bf16)
+#undef LCR_MV_TYPED
 
-template <int N>
+template <int T>
 __global__ void lcr_group_matvec_kernel(const uint8_t * __restrict__ blob,
-                                        const LcrWeightMeta * __restrict__ metas,
-                                        const float * __restrict__ x,
-                                        LcrGroupArgs<N> args) {
+                                         const float * __restrict__ x,
+                                         int64_t o0, int64_t o1, int64_t o2, int64_t o3,
+                                         int i0, int i1, int i2, int i3,
+                                         int r0, int r1, int r2, int r3,
+                                         float *p0, float *p1, float *p2, float *p3) {
     const int lane = threadIdx.x & 31;
     const int wid = threadIdx.x >> 5;
     const int slot = blockIdx.y;
-    const LcrWeightMeta m = metas[args.idx[slot]];
+    int64_t offset; int inc; int rows; float *out;
+    switch (slot) {
+        case 0: offset = o0; inc = i0; rows = r0; out = p0; break;
+        case 1: offset = o1; inc = i1; rows = r1; out = p1; break;
+        case 2: offset = o2; inc = i2; rows = r2; out = p2; break;
+        default: offset = o3; inc = i3; rows = r3; out = p3; break;
+    }
     const int row = blockIdx.x * (LCR_MV_BLOCK / 32) + wid;
-    if (row >= (int)m.out) return;
+    if (row >= rows) return;
     size_t rb = 0;
-    if (lcr_row_bytes(m.type, m.in, &rb) != LCR_OK) return;
-    const float sum = lcr_mv_core(m.type, blob + m.offset + (size_t)row * rb,
-                                  (int)m.in, x, lane);
-    lcr_matvec_reduce(sum, args.out[slot], row);
+    lcr_row_bytes(T, inc, &rb);
+    const float sum = lcr_mv_typed<T>(blob + offset + (size_t)row * rb, inc, x, lane);
+    lcr_matvec_reduce(sum, out, row);
 }
+
+struct LcrSlotMeta {
+    int type;
+    int64_t offset;
+    int in;
+    int out;
+    size_t rb;
+    float *outp;
+};
+
+template <int T>
+static void lcr_launch_group_type(cudaStream_t stream, const uint8_t *blob,
+                                   const float *x, const LcrSlotMeta *group,
+                                   int ngroup, int max_rows) {
+    int64_t o[4] = {0, 0, 0, 0};
+    int inc[4] = {0, 0, 0, 0};
+    int rows[4] = {0, 0, 0, 0};
+    float *p[4] = {nullptr, nullptr, nullptr, nullptr};
+    for (int j = 0; j < ngroup; ++j) {
+        o[j] = group[j].offset; inc[j] = group[j].in;
+        rows[j] = group[j].out; p[j] = group[j].outp;
+    }
+    const dim3 grid((max_rows + LCR_MV_BLOCK / 32 - 1) / (LCR_MV_BLOCK / 32), ngroup);
+    lcr_group_matvec_kernel<T><<<grid, LCR_MV_BLOCK, 0, stream>>>(
+        blob, x, o[0], o[1], o[2], o[3], inc[0], inc[1], inc[2], inc[3],
+        rows[0], rows[1], rows[2], rows[3], p[0], p[1], p[2], p[3]);
+}
+
+#define LCR_GROUP_TYPE_CASE(t)                                                  \
+    case t:                                                                      \
+        lcr_launch_group_type<t>(c->stream, (const uint8_t *)c->d_blob, x,       \
+                                 group, ngroup, group_max);                     \
+        break;
 
 template <int N>
 static int lcr_matvec_group(void *ctx, const int *indices, const float *x,
-                            float * const *outs) {
+                             float * const *outs) {
     if (!ctx || !x || !outs) {
         return LCR_ERR_ARG;
     }
     LcrContext *c = (LcrContext *)ctx;
-    if (!c->d_blob || !c->d_metas) {
+    if (!c->d_blob) {
         return LCR_ERR_RANGE;
     }
-    LcrGroupArgs<N> args;
-    int max_rows = 0;
+    LcrSlotMeta slots[N];
     for (int j = 0; j < N; ++j) {
         const int index = indices[j];
         if (index < 0 || index >= c->count || !outs[j]) {
@@ -701,23 +739,38 @@ static int lcr_matvec_group(void *ctx, const int *indices, const float *x,
         if (rc != LCR_OK) {
             return rc;
         }
-        if ((int)m->out > max_rows) {
-            max_rows = (int)m->out;
-        }
-        args.idx[j] = index;
-        args.out[j] = outs[j];
-    }
-    if (max_rows <= 0) {
-        return LCR_ERR_ARG;
+        slots[j] = {m->type, m->offset, (int)m->in, (int)m->out, rb, outs[j]};
     }
     if (cudaSetDevice(c->device) != cudaSuccess) {
         return LCR_ERR_CUDA;
     }
-    const dim3 grid((max_rows + LCR_MV_BLOCK / 32 - 1) / (LCR_MV_BLOCK / 32), N);
-    lcr_group_matvec_kernel<N><<<grid, LCR_MV_BLOCK, 0, c->stream>>>(
-        (const uint8_t *)c->d_blob, c->d_metas, x, args);
-    return cudaGetLastError() == cudaSuccess ? LCR_OK : LCR_ERR_CUDA;
+    int used[N] = {0};
+    for (int i = 0; i < N; ++i) {
+        if (used[i]) continue;
+        LcrSlotMeta group[N];
+        int ngroup = 0, group_max = 0;
+        for (int j = i; j < N; ++j) {
+            if (used[j] || slots[j].type != slots[i].type) continue;
+            group[ngroup++] = slots[j];
+            used[j] = 1;
+            if (slots[j].out > group_max) group_max = slots[j].out;
+        }
+        if (group_max <= 0) return LCR_ERR_ARG;
+        switch (group[0].type) {
+            LCR_GROUP_TYPE_CASE(LCR_F32)
+            LCR_GROUP_TYPE_CASE(LCR_F16)
+            LCR_GROUP_TYPE_CASE(LCR_Q8_0)
+            LCR_GROUP_TYPE_CASE(LCR_Q4_K)
+            LCR_GROUP_TYPE_CASE(LCR_Q5_K)
+            LCR_GROUP_TYPE_CASE(LCR_Q6_K)
+            LCR_GROUP_TYPE_CASE(LCR_BF16)
+            default: return LCR_ERR_TYPE;
+        }
+        if (cudaGetLastError() != cudaSuccess) return LCR_ERR_CUDA;
+    }
+    return LCR_OK;
 }
+#undef LCR_GROUP_TYPE_CASE
 
 int lcr_gpu_matvec2(void *ctx, int i0, int i1, const float *x,
                     float *o0, float *o1) {
