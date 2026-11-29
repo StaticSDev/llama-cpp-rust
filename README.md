@@ -84,7 +84,7 @@ threads, 15 GiB RAM. **Model:** Qwen3.5-4B-Q4_K_M.gguf.
 | Generation, 6 tokens | 46.14 tok/s | 6.53 tok/s | 0.14× |
 | Generation, 200 tokens, partial CUDA | 54.57 tok/s | 6.34 tok/s | 0.12× |
 | Prefill, 78 tokens, 8-token batches | — | ~76 tok/s | 0.49× |
-| Generation, 32 tokens, tuned GPU graph | — | ~26 tok/s | 0.48× |
+| Generation, 32 tokens, tuned GPU graph | — | ~35 tok/s | 0.64× |
 
 Upstream flags: `-ngl 99 -c 32768 -t 6 -tb 12 -b 2048 -ub 512 -np 1 -fa on
 -ctk q4_0 -ctv q4_0 --context-shift --jinja`. Prompt cache reuse was disabled
