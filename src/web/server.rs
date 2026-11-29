@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::json::{Item, Json};
-use crate::runtime::generate::{generate_stream, Event, Stats};
+use crate::runtime::generate::{generate_stream_with_reasoning, Event, Stats};
 use crate::runtime::types::Weights;
 
 const MAX_HEADERS: usize = 8 * 1024;
@@ -223,13 +223,25 @@ fn openai_chat(
     if let Err(err) = json.value("seed", 0i64) {
         return json_error(stream, "400 Bad Request", &err.to_string());
     }
+    let reasoning = match json.value("reasoning", false) {
+        Ok(reasoning) => reasoning,
+        Err(err) => return json_error(stream, "400 Bad Request", &err.to_string()),
+    };
     if !temp.is_finite() {
         return json_error(stream, "400 Bad Request", "temperature must be finite");
     }
 
     // In GPU mode generate_stream rejects temp > 0 (greedy-only sampler),
     // the same way /api/chat does.
-    let (text, stats) = match generate_stream(weights, &prompt, n, temp, 0.9, |_| {}) {
+    let (text, stats) = match generate_stream_with_reasoning(
+        weights,
+        &prompt,
+        n,
+        temp,
+        0.9,
+        reasoning,
+        |_| {},
+    ) {
         Ok(result) => result,
         Err(err) => return json_error(stream, "500 Internal Server Error", &err.to_string()),
     };
@@ -307,12 +319,24 @@ fn chat(stream: &TcpStream, weights: &Weights, body: &[u8], streaming: bool) -> 
         Ok(top_p) => top_p,
         Err(err) => return json_error(stream, "400 Bad Request", &err.to_string()),
     };
+    let reasoning = match json.value("reasoning", false) {
+        Ok(reasoning) => reasoning,
+        Err(err) => return json_error(stream, "400 Bad Request", &err.to_string()),
+    };
     if !temp.is_finite() || !top_p.is_finite() {
         return json_error(stream, "400 Bad Request", "temp and top_p must be finite");
     }
 
     if !streaming {
-        return match generate_stream(weights, &prompt, n as usize, temp, top_p, |_| {}) {
+        return match generate_stream_with_reasoning(
+            weights,
+            &prompt,
+            n as usize,
+            temp,
+            top_p,
+            reasoning,
+            |_| {},
+        ) {
             Ok((text, _)) => {
                 let json = Json::object_from(vec![Item::new("text", text)]);
                 respond_json(stream, "200 OK", &json)
@@ -335,25 +359,33 @@ fn chat(stream: &TcpStream, weights: &Weights, body: &[u8], streaming: bool) -> 
     };
 
     let mut started = false;
-    let result = generate_stream(weights, &prompt, n as usize, temp, top_p, |event| {
-        if !started {
-            started = true;
-            write(NDJSON_HEAD);
-        }
-        let line = match event {
-            Event::Prompt { done, total } => Json::object_from(vec![
-                Item::new("type", "prompt"),
-                Item::new("done", done),
-                Item::new("total", total),
-            ])
-            .dump_safe(-1),
-            Event::Token(text) => {
-                Json::object_from(vec![Item::new("type", "token"), Item::new("text", text)])
-                    .dump_safe(-1)
+    let result = generate_stream_with_reasoning(
+        weights,
+        &prompt,
+        n as usize,
+        temp,
+        top_p,
+        reasoning,
+        |event| {
+            if !started {
+                started = true;
+                write(NDJSON_HEAD);
             }
-        };
-        write(&(line + "\n"));
-    });
+            let line = match event {
+                Event::Prompt { done, total } => Json::object_from(vec![
+                    Item::new("type", "prompt"),
+                    Item::new("done", done),
+                    Item::new("total", total),
+                ])
+                .dump_safe(-1),
+                Event::Token(text) => {
+                    Json::object_from(vec![Item::new("type", "token"), Item::new("text", text)])
+                        .dump_safe(-1)
+                }
+            };
+            write(&(line + "\n"));
+        },
+    );
 
     if !started {
         write(NDJSON_HEAD);
