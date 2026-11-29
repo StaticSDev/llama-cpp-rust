@@ -39,6 +39,10 @@ enum {
 #define LCR_K_SCALE_SIZE 12
 #define LCR_BLOCK_SIZE 256
 #define LCR_MV_BLOCK 256  /* one warp per output row, no CTA-wide reduction */
+/* The tied LM head is the only vocab-sized matvec (248320 rows here). Logits
+ * feed argmax directly; 0.4% int8 activation error can flip a near-tie token.
+ * Keep that one matvec on the exact float dequant path. */
+#define LCR_EXACT_HEAD_MIN_OUT 32768
 
 // GGML block layouts. The structs mirror ggml-common.h exactly.
 struct LcrBlockQ8_0 {
@@ -837,7 +841,7 @@ static void lcr_launch_matvec(cudaStream_t stream, const uint8_t *blob, int type
                               int in, const float *x, float *out,
                               int64_t offset, size_t row_bytes, unsigned int rows,
                               const int8_t *xq, const int8_t *xrq,
-                              const float *xs) {
+                              const float *xs, bool exact) {
     const dim3 grid((rows + LCR_MV_BLOCK / 32 - 1) / (LCR_MV_BLOCK / 32));
 #define LCR_MV_LAUNCH(kernel) \
     kernel<<<grid, LCR_MV_BLOCK, 0, stream>>>(blob, in, x, out, offset, row_bytes, rows)
@@ -848,9 +852,18 @@ static void lcr_launch_matvec(cudaStream_t stream, const uint8_t *blob, int type
     case LCR_F32:  LCR_MV_LAUNCH(lcr_matvec_f32);  break;
     case LCR_F16:  LCR_MV_LAUNCH(lcr_matvec_f16);  break;
     case LCR_Q8_0: LCR_MV_LAUNCH(lcr_matvec_q8_0); break;
-    case LCR_Q4_K: LCR_MV_LAUNCH_Q(lcr_matvec_q4_k_dp4a); break;
-    case LCR_Q5_K: LCR_MV_LAUNCH_Q(lcr_matvec_q5_k_dp4a); break;
-    case LCR_Q6_K: LCR_MV_LAUNCH_Q(lcr_matvec_q6_k_dp4a); break;
+    case LCR_Q4_K:
+        if (exact) LCR_MV_LAUNCH(lcr_matvec_q4_k);
+        else LCR_MV_LAUNCH_Q(lcr_matvec_q4_k_dp4a);
+        break;
+    case LCR_Q5_K:
+        if (exact) LCR_MV_LAUNCH(lcr_matvec_q5_k);
+        else LCR_MV_LAUNCH_Q(lcr_matvec_q5_k_dp4a);
+        break;
+    case LCR_Q6_K:
+        if (exact) LCR_MV_LAUNCH(lcr_matvec_q6_k);
+        else LCR_MV_LAUNCH_Q(lcr_matvec_q6_k_dp4a);
+        break;
     case LCR_BF16: LCR_MV_LAUNCH(lcr_matvec_bf16); break;
     default: break;
     }
@@ -1297,12 +1310,13 @@ int lcr_gpu_matvec(void *ctx, int index, const float *x, float *out) {
                         c->stream) != cudaSuccess) {
         return LCR_ERR_CUDA;
     }
-    if (lcr_type_needs_q(m->type)) {
+    const bool exact_head = no >= (size_t)LCR_EXACT_HEAD_MIN_OUT;
+    if (lcr_type_needs_q(m->type) && !exact_head) {
         lcr_quantize_x(c->stream, c->d_x, (int)m->in, c->d_xq, c->d_xrq, c->d_xscale);
     }
     lcr_launch_matvec(c->stream, (const uint8_t *)c->d_blob, m->type, (int)m->in,
                       c->d_x, c->d_y, m->offset, rb, (unsigned int)no,
-                      c->d_xq, c->d_xrq, c->d_xscale);
+                      c->d_xq, c->d_xrq, c->d_xscale, exact_head);
     if (cudaGetLastError() != cudaSuccess) {
         return LCR_ERR_CUDA;
     }
@@ -1945,12 +1959,13 @@ int lcr_gpu_matvec_device(void *ctx, int index, const float *x, float *out) {
         return rc;
     }
     size_t no = (size_t)m->out;
-    if (lcr_type_needs_q(m->type)) {
+    const bool exact_head = no >= (size_t)LCR_EXACT_HEAD_MIN_OUT;
+    if (lcr_type_needs_q(m->type) && !exact_head) {
         lcr_quantize_x(c->stream, x, (int)m->in, c->d_xq, c->d_xrq, c->d_xscale);
     }
     lcr_launch_matvec(c->stream, (const uint8_t *)c->d_blob, m->type, (int)m->in,
                       x, out, m->offset, rb, (unsigned int)no,
-                      c->d_xq, c->d_xrq, c->d_xscale);
+                      c->d_xq, c->d_xrq, c->d_xscale, exact_head);
     if (cudaGetLastError() != cudaSuccess) {
         return LCR_ERR_CUDA;
     }
