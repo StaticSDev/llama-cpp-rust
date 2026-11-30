@@ -38,7 +38,7 @@ enum {
 #define LCR_QK_K 256
 #define LCR_K_SCALE_SIZE 12
 #define LCR_BLOCK_SIZE 256
-#define LCR_MV_BLOCK 256  /* one warp per output row, no CTA-wide reduction */
+#define LCR_MV_BLOCK 128  /* one warp per output row, no CTA-wide reduction */
 /* The tied LM head is the only vocab-sized matvec (248320 rows here). Logits
  * feed argmax directly; 0.4% int8 activation error can flip a near-tie token.
  * Keep that one matvec on the exact float dequant path. */
