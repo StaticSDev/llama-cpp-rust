@@ -6,6 +6,7 @@
 //! return a descriptive error so a backend can supply its own implementation.
 
 use crate::core::{Error, Result};
+use crate::ggml::quants::{fp16_to_fp32, fp32_to_fp16};
 
 use super::types::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, QType};
 
@@ -201,6 +202,428 @@ fn dequant_q5_1(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+const QK_K: usize = 256;
+const GROUP_MAX_EPS: f32 = 1e-15;
+
+// ggml rounds by adding a magic float and reading the mantissa bits.
+fn nearest_int(x: f32) -> i32 {
+    let bits = (x + 12582912.0f32).to_bits() as i32;
+    (bits & 0x007fffff) - 0x00400000
+}
+
+// ggml make_qx_quants with rmse_type = 1.
+fn make_qx_quants(x: &[f32], nmax: i32, w: Option<&[f32]>) -> (f32, Vec<i8>) {
+    let mut max = 0.0f32;
+    let mut amax = 0.0f32;
+    for &v in x {
+        let ax = v.abs();
+        if ax > amax {
+            amax = ax;
+            max = v;
+        }
+    }
+    let mut l = vec![0i8; x.len()];
+    if amax < GROUP_MAX_EPS {
+        return (0.0, l);
+    }
+    let mut iscale = -(nmax as f32) / max;
+    let mut sumlx = 0.0f32;
+    let mut suml2 = 0.0f32;
+    for (i, &v) in x.iter().enumerate() {
+        let q = nearest_int(iscale * v).clamp(-nmax, nmax - 1);
+        l[i] = (q + nmax) as i8;
+        let weight = w.map_or(v * v, |m| m[i]);
+        sumlx += weight * v * q as f32;
+        suml2 += weight * (q * q) as f32;
+    }
+    let mut scale = if suml2 != 0.0 { sumlx / suml2 } else { 0.0 };
+    let mut best = scale * sumlx;
+    for is in -9..=9 {
+        if is == 0 {
+            continue;
+        }
+        iscale = -((nmax as f32) + 0.1f32 * is as f32) / max;
+        let (mut slx, mut sl2) = (0.0f32, 0.0f32);
+        for (i, &v) in x.iter().enumerate() {
+            let q = nearest_int(iscale * v).clamp(-nmax, nmax - 1);
+            let weight = w.map_or(v * v, |m| m[i]);
+            slx += weight * v * q as f32;
+            sl2 += weight * (q * q) as f32;
+        }
+        if sl2 > 0.0 && slx * slx > best * sl2 {
+            for (i, &v) in x.iter().enumerate() {
+                let q = nearest_int(iscale * v).clamp(-nmax, nmax - 1);
+                l[i] = (q + nmax) as i8;
+            }
+            scale = slx / sl2;
+            best = scale * slx;
+        }
+    }
+    (scale, l)
+}
+
+// ggml make_qkx2_quants / make_qkx3_quants (use_mad = false).
+fn make_qkx_quants(
+    x: &[f32],
+    weights: &[f32],
+    nmax: i32,
+    the_min: &mut f32,
+    l: &mut [u8],
+    laux: &mut [u8],
+    rmin: f32,
+    rdelta: f32,
+    nstep: i32,
+) -> f32 {
+    let mut min = x[0];
+    let mut max = x[0];
+    let mut sum_w = weights[0];
+    let mut sum_x = sum_w * x[0];
+    for (i, &v) in x.iter().enumerate().skip(1) {
+        if v < min {
+            min = v;
+        }
+        if v > max {
+            max = v;
+        }
+        sum_w += weights[i];
+        sum_x += weights[i] * v;
+    }
+    if min > 0.0 {
+        min = 0.0;
+    }
+    if max <= min {
+        l.fill(0);
+        *the_min = -min;
+        return 0.0;
+    }
+    let mut iscale = nmax as f32 / (max - min);
+    let mut scale = 1.0 / iscale;
+    let mut best_error = 0.0f32;
+    for (i, &v) in x.iter().enumerate() {
+        let q = nearest_int(iscale * (v - min)).clamp(0, nmax) as u8;
+        l[i] = q;
+        let diff = scale * q as f32 + min - v;
+        best_error += weights[i] * diff * diff;
+    }
+    for is in 0..=nstep {
+        iscale = (rmin + rdelta * is as f32 + nmax as f32) / (max - min);
+        let (mut sum_l, mut sum_l2, mut sum_xl) = (0.0f32, 0.0f32, 0.0f32);
+        for (i, &v) in x.iter().enumerate() {
+            let vq = iscale * (v - min);
+            let q = if vq > 0.0 {
+                nearest_int(vq.min(nmax as f32)).clamp(0, nmax) as u8
+            } else {
+                0
+            };
+            laux[i] = q;
+            sum_l += weights[i] * q as f32;
+            sum_l2 += weights[i] * q as f32 * q as f32;
+            sum_xl += weights[i] * q as f32 * v;
+        }
+        let denom = sum_w * sum_l2 - sum_l * sum_l;
+        if denom > 0.0 {
+            let mut this_scale = (sum_w * sum_xl - sum_x * sum_l) / denom;
+            let mut this_min = (sum_l2 * sum_x - sum_l * sum_xl) / denom;
+            if this_min > 0.0 {
+                this_min = 0.0;
+                this_scale = sum_xl / sum_l2;
+            }
+            let mut cur_error = 0.0f32;
+            for (i, &v) in x.iter().enumerate() {
+                let diff = this_scale * laux[i] as f32 + this_min - v;
+                cur_error += weights[i] * diff * diff;
+            }
+            if cur_error < best_error {
+                l.copy_from_slice(laux);
+                best_error = cur_error;
+                scale = this_scale;
+                min = this_min;
+            }
+        }
+    }
+    *the_min = -min;
+    scale
+}
+
+// ggml make_qp_quants.
+fn make_qp_quants(x: &[f32], nmax: i32, w: &[f32]) -> (f32, Vec<u8>) {
+    let mut max = 0.0f32;
+    for &v in x {
+        if v > max {
+            max = v;
+        }
+    }
+    let mut l = vec![0u8; x.len()];
+    if max < GROUP_MAX_EPS {
+        return (0.0, l);
+    }
+    let mut iscale = nmax as f32 / max;
+    for (i, &v) in x.iter().enumerate() {
+        l[i] = nearest_int(iscale * v).min(nmax) as u8;
+    }
+    let scale = 1.0 / iscale;
+    let mut best_mse = 0.0f32;
+    for (i, &v) in x.iter().enumerate() {
+        let diff = v - scale * l[i] as f32;
+        best_mse += w[i] * diff * diff;
+    }
+    for is in -4..=4 {
+        if is == 0 {
+            continue;
+        }
+        let trial = (0.1f32 * is as f32 + nmax as f32) / max;
+        let mut mse = 0.0f32;
+        for (i, &v) in x.iter().enumerate() {
+            let q = nearest_int(trial * v).min(nmax) as u8;
+            let diff = v - (1.0 / trial) * q as f32;
+            mse += w[i] * diff * diff;
+        }
+        if mse < best_mse {
+            best_mse = mse;
+            iscale = trial;
+        }
+    }
+    for (i, &v) in x.iter().enumerate() {
+        l[i] = nearest_int(iscale * v).min(nmax) as u8;
+    }
+    let (mut sumlx, mut suml2) = (0.0f32, 0.0f32);
+    for (i, &v) in x.iter().enumerate() {
+        let q = l[i] as f32;
+        sumlx += w[i] * v * q;
+        suml2 += w[i] * q * q;
+    }
+    for _ in 0..5 {
+        let mut changed = 0;
+        for (i, &v) in x.iter().enumerate() {
+            let slx = sumlx - w[i] * v * l[i] as f32;
+            let sl2 = suml2 - w[i] * l[i] as f32 * l[i] as f32;
+            if slx > 0.0 && sl2 > 0.0 {
+                let new_l = nearest_int(v * sl2 / slx).min(nmax) as u8;
+                if new_l != l[i] {
+                    let nlx = slx + w[i] * v * new_l as f32;
+                    let nl2 = sl2 + w[i] * new_l as f32 * new_l as f32;
+                    if nlx * nlx * suml2 > sumlx * sumlx * nl2 {
+                        l[i] = new_l;
+                        sumlx = nlx;
+                        suml2 = nl2;
+                        changed += 1;
+                    }
+                }
+            }
+        }
+        if changed == 0 {
+            break;
+        }
+    }
+    let scale = if suml2 > 0.0 { sumlx / suml2 } else { 0.0 };
+    (scale, l)
+}
+
+fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        ((q[j + 4] & 0x0f) | ((q[j - 4] >> 6) << 4), (q[j + 4] >> 4) | ((q[j] >> 6) << 4))
+    }
+}
+
+fn quant_q4_k(x: &[f32], dst: &mut [u8], imatrix: Option<&[f32]>) {
+    let mut l = [0u8; QK_K];
+    let mut laux = [0u8; 32];
+    let mut weights = [0.0f32; 32];
+    let mut sw = [0.0f32; 8];
+    let mut scales = [0.0f32; 8];
+    let mut mins = [0.0f32; 8];
+    for (b, xb) in x.chunks_exact(QK_K).enumerate() {
+        let wb = imatrix.and_then(|m| m.get(b * QK_K..(b + 1) * QK_K));
+        if let Some(wb) = wb {
+            let sum_x2: f32 = xb.iter().map(|v| v * v).sum();
+            let sigma2 = 2.0 * sum_x2 / QK_K as f32;
+            for j in 0..8 {
+                let wj = &wb[j * 32..(j + 1) * 32];
+                for i in 0..32 {
+                    let v = xb[j * 32 + i];
+                    weights[i] = wj[i] * (sigma2 + v * v).sqrt();
+                }
+            }
+        }
+        for j in 0..8 {
+            let xj = &xb[j * 32..(j + 1) * 32];
+            if wb.is_none() {
+                let sum_x2: f32 = xj.iter().map(|v| v * v).sum();
+                let av_x = (sum_x2 / 32.0).sqrt();
+                for (i, &v) in xj.iter().enumerate() {
+                    weights[i] = av_x + v.abs();
+                }
+            }
+            let (rmin, rdelta, nstep) = if wb.is_some() {
+                (-0.9f32, 0.05f32, 36)
+            } else {
+                (-1.0f32, 0.1f32, 20)
+            };
+            scales[j] = make_qkx_quants(
+                xj,
+                &weights,
+                15,
+                &mut mins[j],
+                &mut l[j * 32..(j + 1) * 32],
+                &mut laux,
+                rmin,
+                rdelta,
+                nstep,
+            );
+            sw[j] = weights.iter().sum();
+        }
+        let (d, ls, dmin, lm) = if wb.is_some() {
+            let (d, ls) = make_qp_quants(&scales, 63, &sw);
+            let (dmin, lm) = make_qp_quants(&mins, 63, &sw);
+            (d, ls, dmin, lm)
+        } else {
+            let mut max_scale = 0.0f32;
+            let mut max_min = 0.0f32;
+            for j in 0..8 {
+                max_scale = max_scale.max(scales[j]);
+                max_min = max_min.max(mins[j]);
+            }
+            let inv_scale = if max_scale > 0.0 { 63.0 / max_scale } else { 0.0 };
+            let inv_min = if max_min > 0.0 { 63.0 / max_min } else { 0.0 };
+            let ls: Vec<u8> = (0..8)
+                .map(|j| (nearest_int(inv_scale * scales[j]) as u8).min(63))
+                .collect();
+            let lm: Vec<u8> = (0..8)
+                .map(|j| (nearest_int(inv_min * mins[j]) as u8).min(63))
+                .collect();
+            (max_scale / 63.0, ls, max_min / 63.0, lm)
+        };
+        let out = &mut dst[b * 144..(b + 1) * 144];
+        out[4..16].fill(0);
+        for j in 0..8 {
+            if j < 4 {
+                out[4 + j] = ls[j];
+                out[8 + j] = lm[j];
+            } else {
+                out[8 + j] = (ls[j] & 0x0f) | ((lm[j] & 0x0f) << 4);
+                out[j] |= (ls[j] >> 4) << 6;
+                out[4 + j] |= (lm[j] >> 4) << 6;
+            }
+        }
+        out[0..2].copy_from_slice(&fp32_to_fp16(d).to_le_bytes());
+        out[2..4].copy_from_slice(&fp32_to_fp16(dmin).to_le_bytes());
+        let d_deq = fp16_to_fp32(u16::from_le_bytes([out[0], out[1]]));
+        let min_deq = fp16_to_fp32(u16::from_le_bytes([out[2], out[3]]));
+        for j in 0..8 {
+            let (sc, m) = get_scale_min_k4(j, &out[4..16]);
+            let d = d_deq * sc as f32;
+            if d == 0.0 {
+                continue;
+            }
+            let dm = min_deq * m as f32;
+            for i in 0..32 {
+                let v = (xb[j * 32 + i] + dm) / d;
+                l[j * 32 + i] = nearest_int(v).clamp(0, 15) as u8;
+            }
+        }
+        for j in (0..QK_K).step_by(64) {
+            for i in 0..32 {
+                out[16 + j / 2 + i] = l[j + i] | (l[j + i + 32] << 4);
+            }
+        }
+    }
+}
+
+fn dequant_q4_k(src: &[u8], dst: &mut [f32]) {
+    let d = fp16_to_fp32(u16::from_le_bytes([src[0], src[1]]));
+    let min = fp16_to_fp32(u16::from_le_bytes([src[2], src[3]]));
+    let mut is = 0;
+    for j in (0..QK_K).step_by(64) {
+        let (sc1, m1) = get_scale_min_k4(is, &src[4..16]);
+        let (sc2, m2) = get_scale_min_k4(is + 1, &src[4..16]);
+        let (d1, m1) = (d * sc1 as f32, min * m1 as f32);
+        let (d2, m2) = (d * sc2 as f32, min * m2 as f32);
+        for i in 0..32 {
+            dst[j + i] = d1 * (src[16 + j / 2 + i] & 0x0f) as f32 - m1;
+            dst[j + 32 + i] = d2 * (src[16 + j / 2 + i] >> 4) as f32 - m2;
+        }
+        is += 2;
+    }
+}
+
+fn quant_q6_k(x: &[f32], dst: &mut [u8], imatrix: Option<&[f32]>) {
+    let mut l = [0i16; QK_K];
+    let mut scales = [0.0f32; 16];
+    let mut max_scale = 0.0f32;
+    let mut max_abs_scale = 0.0f32;
+    for (ib, xb) in x.chunks_exact(16).take(16).enumerate() {
+        let w = imatrix.and_then(|m| m.get(ib * 16..(ib + 1) * 16));
+        let (scale, q) = make_qx_quants(xb, 32, w);
+        scales[ib] = scale;
+        for i in 0..16 {
+            l[ib * 16 + i] = q[i] as i16 + 32;
+        }
+        if scale.abs() > max_abs_scale {
+            max_abs_scale = scale.abs();
+            max_scale = scale;
+        }
+    }
+    let out = &mut dst[..210];
+    out.fill(0);
+    if max_abs_scale < GROUP_MAX_EPS {
+        return;
+    }
+    let iscale = -128.0f32 / max_scale;
+    out[208..210].copy_from_slice(&fp32_to_fp16(1.0 / iscale).to_le_bytes());
+    for ib in 0..16 {
+        out[192 + ib] = 127i32.min(nearest_int(iscale * scales[ib])) as u8;
+    }
+    let d_block = fp16_to_fp32(u16::from_le_bytes([out[208], out[209]]));
+    for j in 0..16 {
+        let d = d_block * out[192 + j] as i8 as f32;
+        if d == 0.0 {
+            continue;
+        }
+        for i in 0..16 {
+            l[j * 16 + i] = nearest_int(x[j * 16 + i] / d).clamp(-32, 31) as i16 + 32;
+        }
+    }
+    let (mut ql_off, mut qh_off) = (0usize, 128usize);
+    for base in (0..QK_K).step_by(128) {
+        for i in 0..32 {
+            let q1 = l[base + i] & 0x0f;
+            let q2 = l[base + 32 + i] & 0x0f;
+            let q3 = l[base + 64 + i] & 0x0f;
+            let q4 = l[base + 96 + i] & 0x0f;
+            out[ql_off + i] = (q1 | (q3 << 4)) as u8;
+            out[ql_off + 32 + i] = (q2 | (q4 << 4)) as u8;
+            out[qh_off + i] = ((l[base + i] >> 4)
+                | ((l[base + 32 + i] >> 4) << 2)
+                | ((l[base + 64 + i] >> 4) << 4)
+                | ((l[base + 96 + i] >> 4) << 6)) as u8;
+        }
+        ql_off += 64;
+        qh_off += 32;
+    }
+}
+
+fn dequant_q6_k(src: &[u8], dst: &mut [f32]) {
+    let d = fp16_to_fp32(u16::from_le_bytes([src[208], src[209]]));
+    for (qo, ho, so, yo) in [
+        (0usize, 128usize, 192usize, 0usize),
+        (64, 160, 200, 128),
+    ] {
+        for l in 0..32 {
+            let is = l / 16;
+            let q1 = ((src[qo + l] & 0x0f) | (((src[ho + l] >> 0) & 3) << 4)) as i8 - 32;
+            let q2 = ((src[qo + 32 + l] & 0x0f) | (((src[ho + l] >> 2) & 3) << 4)) as i8 - 32;
+            let q3 = ((src[qo + l] >> 4) | (((src[ho + l] >> 4) & 3) << 4)) as i8 - 32;
+            let q4 = ((src[qo + 32 + l] >> 4) | (((src[ho + l] >> 6) & 3) << 4)) as i8 - 32;
+            dst[yo + l] = d * src[so + is] as i8 as f32 * q1 as f32;
+            dst[yo + 32 + l] = d * src[so + is + 2] as i8 as f32 * q2 as f32;
+            dst[yo + 64 + l] = d * src[so + is + 4] as i8 as f32 * q3 as f32;
+            dst[yo + 96 + l] = d * src[so + is + 6] as i8 as f32 * q4 as f32;
+        }
+    }
+}
+
 fn quant_q8_0(x: &[f32], dst: &mut [u8], w: Option<&[f32]>) {
     let (amax, _) = max_abs(x);
     let d = weighted_scale(x, w, amax / 127.0, 127.0);
@@ -247,7 +670,13 @@ impl Quantizer for NativeQuantizer {
                     *out = bf16_to_f32(u16::from_le_bytes([src[2 * i], src[2 * i + 1]]));
                 }
             }
-            QType::Q4_0 | QType::Q4_1 | QType::Q5_0 | QType::Q5_1 | QType::Q8_0 => {
+            QType::Q4_0
+            | QType::Q4_1
+            | QType::Q5_0
+            | QType::Q5_1
+            | QType::Q8_0
+            | QType::Q4K
+            | QType::Q6K => {
                 let bs = ty.blck_size() as usize;
                 if dst.len() % bs != 0 {
                     return Err(Error::new(format!(
@@ -271,6 +700,8 @@ impl Quantizer for NativeQuantizer {
                         QType::Q5_0 => dequant_q5_0(s, d),
                         QType::Q5_1 => dequant_q5_1(s, d),
                         QType::Q8_0 => dequant_q8_0(s, d),
+                        QType::Q4K => dequant_q4_k(s, d),
+                        QType::Q6K => dequant_q6_k(s, d),
                         _ => unreachable!(),
                     }
                 }
@@ -315,7 +746,13 @@ impl Quantizer for NativeQuantizer {
                     dst[i * 2..i * 2 + 2].copy_from_slice(&f32_to_bf16(v).to_le_bytes());
                 }
             }
-            QType::Q4_0 | QType::Q4_1 | QType::Q5_0 | QType::Q5_1 | QType::Q8_0 => {
+            QType::Q4_0
+            | QType::Q4_1
+            | QType::Q5_0
+            | QType::Q5_1
+            | QType::Q8_0
+            | QType::Q4K
+            | QType::Q6K => {
                 let bs = ty.blck_size() as usize;
                 if src.len() % bs != 0 {
                     return Err(Error::new(format!(
@@ -336,6 +773,8 @@ impl Quantizer for NativeQuantizer {
                         QType::Q5_0 => quant_q5_0(x, out, w),
                         QType::Q5_1 => quant_q5_1(x, out, w),
                         QType::Q8_0 => quant_q8_0(x, out, w),
+                        QType::Q4K => quant_q4_k(x, out, w),
+                        QType::Q6K => quant_q6_k(x, out, w),
                         _ => unreachable!(),
                     }
                 }
@@ -466,5 +905,101 @@ mod tests {
         for (a, b) in x.iter().zip(out.iter()) {
             assert!((a - b).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn k_quant_block_layout() {
+        assert_eq!(QType::Q4K.type_size(), 144);
+        assert_eq!(QType::Q4K.blck_size(), 256);
+        assert_eq!(QType::Q4K.bits_per_weight(), 4.5);
+        assert_eq!(QType::Q4K.name(), "q4_K");
+        assert_eq!(QType::Q6K.type_size(), 210);
+        assert_eq!(QType::Q6K.blck_size(), 256);
+        assert_eq!(QType::Q6K.name(), "q6_K");
+    }
+
+    fn synthetic_row() -> Vec<f32> {
+        (0..512)
+            .map(|i| {
+                let t = i as f32;
+                (t * 0.37).sin() * (0.4 + (t / 97.0).fract()) - 0.2
+            })
+            .collect()
+    }
+
+    #[test]
+    fn k_quants_match_ggml_reference_bytes() {
+        use crate::ggml::quants::{
+            quantize_row_q4_K_ref, quantize_row_q6_K_ref, BlockQ4K, BlockQ6K,
+        };
+        let x = synthetic_row();
+        let q = NativeQuantizer;
+        let mut ours4 = vec![0u8; 2 * 144];
+        q.quantize_row(QType::Q4K, &x, &mut ours4, None).unwrap();
+        let mut b4 = [BlockQ4K { d: 0, dmin: 0, scales: [0; 12], qs: [0; 128] }; 2];
+        quantize_row_q4_K_ref(&x, &mut b4, x.len()).unwrap();
+        let mut ref4 = Vec::new();
+        for b in &b4 {
+            ref4.extend_from_slice(&b.d.to_le_bytes());
+            ref4.extend_from_slice(&b.dmin.to_le_bytes());
+            ref4.extend_from_slice(&b.scales);
+            ref4.extend_from_slice(&b.qs);
+        }
+        assert_eq!(ours4, ref4);
+
+        let mut ours6 = vec![0u8; 2 * 210];
+        q.quantize_row(QType::Q6K, &x, &mut ours6, None).unwrap();
+        let mut b6 = [BlockQ6K { ql: [0; 128], qh: [0; 64], scales: [0; 16], d: 0 }; 2];
+        quantize_row_q6_K_ref(&x, &mut b6, x.len()).unwrap();
+        let mut ref6 = Vec::new();
+        for b in &b6 {
+            ref6.extend_from_slice(&b.ql);
+            ref6.extend_from_slice(&b.qh);
+            for &s in &b.scales {
+                ref6.push(s as u8);
+            }
+            ref6.extend_from_slice(&b.d.to_le_bytes());
+        }
+        assert_eq!(ours6, ref6);
+    }
+
+    #[test]
+    fn q4_k_round_trip_error_bound() {
+        let x = synthetic_row();
+        let q = NativeQuantizer;
+        let mut buf = vec![0u8; 2 * 144];
+        assert_eq!(q.quantize_row(QType::Q4K, &x, &mut buf, None).unwrap(), 288);
+        let mut out = vec![0.0f32; x.len()];
+        q.dequantize_row(QType::Q4K, &buf, &mut out).unwrap();
+        let mse: f64 = x
+            .iter()
+            .zip(out.iter())
+            .map(|(a, b)| {
+                let d = *a as f64 - *b as f64;
+                d * d
+            })
+            .sum::<f64>()
+            / x.len() as f64;
+        assert!(mse < 0.01, "q4_K mse {mse}");
+    }
+
+    #[test]
+    fn q6_k_round_trip_error_bound() {
+        let x = synthetic_row();
+        let q = NativeQuantizer;
+        let mut buf = vec![0u8; 2 * 210];
+        assert_eq!(q.quantize_row(QType::Q6K, &x, &mut buf, None).unwrap(), 420);
+        let mut out = vec![0.0f32; x.len()];
+        q.dequantize_row(QType::Q6K, &buf, &mut out).unwrap();
+        let mse: f64 = x
+            .iter()
+            .zip(out.iter())
+            .map(|(a, b)| {
+                let d = *a as f64 - *b as f64;
+                d * d
+            })
+            .sum::<f64>()
+            / x.len() as f64;
+        assert!(mse < 0.005, "q6_K mse {mse}");
     }
 }

@@ -49,9 +49,9 @@ pub use target_metrics::{
     winsorize_values, MseCache, QuantError, TensorScore, WceCache,
 };
 pub use target_types::{
-    is_angle_sensitive, is_inner_product_sensitive, is_iq, TypeChoice, TypeScores, ATTN_V_BOOST,
-    BOOST_TAPER, DOWNWARD_THRESHOLD, EPSILON, FFN_DOWN_BOOST, HASH_MAGIC, LQ_INFINITE,
-    OUTPUT_BOOST, QUANT_TYPES, STATE_MAGIC, TIED_EMBD_BOOST,
+    is_angle_sensitive, is_inner_product_sensitive, is_iq, q4_k_m_tensor_type, TypeChoice,
+    TypeScores, ATTN_V_BOOST, BOOST_TAPER, DOWNWARD_THRESHOLD, EPSILON, FFN_DOWN_BOOST,
+    HASH_MAGIC, LQ_INFINITE, OUTPUT_BOOST, QUANT_TYPES, STATE_MAGIC, TIED_EMBD_BOOST,
 };
 pub use types::{
     bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, fallback_type_for, QTensor, QType,

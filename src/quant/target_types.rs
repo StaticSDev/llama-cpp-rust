@@ -1,5 +1,6 @@
 //! Types used by the `--target-bpw` / `--target-size` optimizer.
 
+use super::names::{tensor_get_category, tensor_name_match_unused_kv, TensorCategory};
 use super::types::QType;
 
 /// Candidate quantization type and its measured properties.
@@ -76,6 +77,26 @@ pub const QUANT_TYPES: [QType; 21] = [
     QType::Bf16,
 ];
 
+/// `q4_k_m` tensor rule: K-quants for weights, higher precision for the
+/// tensors that carry the most quantization loss.
+pub fn q4_k_m_tensor_type(name: &str, ncols: i64, n_unused_from: i32) -> QType {
+    let mut ty = match tensor_get_category(name) {
+        TensorCategory::TokenEmbd
+        | TensorCategory::Output
+        | TensorCategory::AttentionV
+        | TensorCategory::AttentionQkv
+        | TensorCategory::AttentionKvB => QType::Q6K,
+        _ => QType::Q4K,
+    };
+    if tensor_name_match_unused_kv(name, n_unused_from) {
+        ty = QType::Q4_0;
+    }
+    if ncols > 0 && ncols % ty.blck_size() != 0 {
+        ty = QType::F16;
+    }
+    ty
+}
+
 pub const EPSILON: f64 = 1e-12;
 pub const LQ_INFINITE: f64 = f64::INFINITY;
 pub const STATE_MAGIC: u64 = 0x4250_572d_5632;
@@ -132,4 +153,42 @@ pub fn djb2_hash(data: &[u8], mut h: u64) -> u64 {
 
 pub fn hash_u64(h: u64, value: u64) -> u64 {
     djb2_hash(&value.to_ne_bytes(), h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q4_k_m_type_selection() {
+        assert_eq!(
+            q4_k_m_tensor_type("token_embd.weight", 4096, -1),
+            QType::Q6K
+        );
+        assert_eq!(q4_k_m_tensor_type("output.weight", 4096, -1), QType::Q6K);
+        assert_eq!(
+            q4_k_m_tensor_type("blk.0.attn_v.weight", 4096, -1),
+            QType::Q6K
+        );
+        assert_eq!(
+            q4_k_m_tensor_type("blk.0.attn_qkv.weight", 4096, -1),
+            QType::Q6K
+        );
+        assert_eq!(
+            q4_k_m_tensor_type("blk.0.attn_k.weight", 4096, -1),
+            QType::Q4K
+        );
+        assert_eq!(
+            q4_k_m_tensor_type("blk.0.ffn_down.weight", 4096, -1),
+            QType::Q4K
+        );
+        assert_eq!(
+            q4_k_m_tensor_type("blk.10.attn_v.weight", 4096, 8),
+            QType::Q4_0
+        );
+        assert_eq!(
+            q4_k_m_tensor_type("blk.0.ffn_up.weight", 300, -1),
+            QType::F16
+        );
+    }
 }

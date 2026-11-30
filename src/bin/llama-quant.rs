@@ -7,6 +7,7 @@
 use std::env;
 use std::fs;
 
+use llama_cpp_rust::arch::arch_from_string;
 use llama_cpp_rust::gguf::{
     gguf_get_arr_n, gguf_get_arr_str, gguf_get_val_bool, gguf_get_val_f32, gguf_get_val_i32,
     gguf_get_val_i64, gguf_get_val_str, gguf_get_val_u32, gguf_get_val_u64, gguf_init_from_file,
@@ -14,19 +15,18 @@ use llama_cpp_rust::gguf::{
 };
 use llama_cpp_rust::model_saver::{save_model, SavedTensor, SavedValue};
 use llama_cpp_rust::quant::{
-    dequantize_slab, quantize_slab, FType, NativeQuantizer, QType,
+    dequantize_slab, q4_k_m_tensor_type, quantize_slab, tensor_allows_quantization, FType,
+    NativeQuantizer, QTensor, QType, QuantizeParams,
 };
 
 const USAGE: &str = "\
-Usage: llama-quant --input <model.gguf> --output <out.gguf> --type <type>
+Usage: llama-quant --input <model.gguf> --output <out.gguf> -q <type>
 
 Options:
   --input <path>    Input GGUF model
   --output <path>   Output GGUF model
-  --type <type>     Target tensor type
-  --help            Print this help
-
-Supported types: f32, f16, bf16, q4_0, q4_1, q5_0, q5_1, q8_0";
+  -q, --type <type> Target type (q4_k_m selects a per-tensor mixture)
+  --help            Print this help";
 
 const SUPPORTED: &[(&str, QType)] = &[
     ("f32", QType::F32),
@@ -37,36 +37,45 @@ const SUPPORTED: &[(&str, QType)] = &[
     ("q5_0", QType::Q5_0),
     ("q5_1", QType::Q5_1),
     ("q8_0", QType::Q8_0),
+    ("q4_k", QType::Q4K),
+    ("q6_k", QType::Q6K),
 ];
+
+#[derive(Clone, Copy)]
+enum Target {
+    Single(QType),
+    Q4KMixed,
+}
 
 fn supported_names() -> String {
     SUPPORTED
         .iter()
         .map(|(name, _)| *name)
+        .chain(std::iter::once("q4_k_m"))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-fn parse_type(name: &str) -> std::result::Result<QType, String> {
+fn parse_type(name: &str) -> std::result::Result<Target, String> {
     let lower = name.to_ascii_lowercase();
+    if lower == "q4_k_m" {
+        return Ok(Target::Q4KMixed);
+    }
     for (candidate, ty) in SUPPORTED {
         if *candidate == lower {
-            return Ok(*ty);
+            return Ok(Target::Single(*ty));
         }
     }
-    let detail = if lower.starts_with("q4_k") || lower.starts_with("q5_k") {
-        " K-quants have no pure-Rust quantizer"
-    } else {
-        ""
-    };
     Err(format!(
-        "unsupported type '{name}'{detail}; supported types: {}",
+        "unsupported type '{name}'; supported types: {}",
         supported_names()
     ))
 }
 
 fn ftype_for(ty: QType) -> FType {
     match ty {
+        QType::Q4K => FType::MostlyQ4KM,
+        QType::Q6K => FType::MostlyQ6K,
         QType::F32 => FType::AllF32,
         QType::F16 => FType::MostlyF16,
         QType::Bf16 => FType::MostlyBf16,
@@ -91,9 +100,57 @@ fn decode_array_i32(data: &[u8]) -> Vec<i32> {
         .collect()
 }
 
+fn kv_id(ctx: &GgufContext, key: &str) -> Option<i64> {
+    ctx.kv
+        .iter()
+        .position(|k| k.key == key)
+        .map(|i| i as i64)
+}
+
+fn kv_u32(ctx: &GgufContext, key: &str) -> u32 {
+    kv_id(ctx, key)
+        .map(|id| gguf_get_val_u32(ctx, id))
+        .unwrap_or(0)
+}
+
+fn kv_str(ctx: &GgufContext, key: &str) -> String {
+    kv_id(ctx, key)
+        .map(|id| gguf_get_val_str(ctx, id).to_owned())
+        .unwrap_or_default()
+}
+
+/// Choose the tensor type for one tensor; `q4_k_m` follows the mixed K-quant rules.
+fn target_for_tensor(
+    target: Target,
+    name: &str,
+    ne: [i64; 4],
+    src_ty: QType,
+    arch: llama_cpp_rust::arch::Arch,
+    params: &QuantizeParams,
+    n_unused_from: i32,
+) -> QType {
+    match target {
+        Target::Single(ty) => ty,
+        Target::Q4KMixed => {
+            let tensor = QTensor {
+                name: name.to_owned(),
+                ne,
+                ty: src_ty,
+                data: Vec::new(),
+                split: 0,
+                offset: 0,
+            };
+            if !tensor_allows_quantization(params, arch, &tensor) {
+                return src_ty;
+            }
+            q4_k_m_tensor_type(name, ne[0], n_unused_from)
+        }
+    }
+}
+
 /// Copy every metadata value `SavedValue` can represent. The file type and
 /// quantization version are refreshed below instead of copied verbatim.
-fn copy_metadata(ctx: &GgufContext, ty: QType) -> Vec<(String, SavedValue)> {
+fn copy_metadata(ctx: &GgufContext, ftype: FType) -> Vec<(String, SavedValue)> {
     let mut out = Vec::with_capacity(ctx.kv.len() + 2);
     for (i, kv) in ctx.kv.iter().enumerate() {
         let id = i as i64;
@@ -148,7 +205,7 @@ fn copy_metadata(ctx: &GgufContext, ty: QType) -> Vec<(String, SavedValue)> {
     }
     out.push((
         "general.file_type".to_owned(),
-        SavedValue::U32(ftype_for(ty).as_i32() as u32),
+        SavedValue::U32(ftype.as_i32() as u32),
     ));
     out.push((
         "general.quantization_version".to_owned(),
@@ -254,12 +311,12 @@ fn run() -> std::result::Result<(), String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" | "-h" => {
-                println!("{USAGE}");
+                println!("{USAGE}\nSupported types: {}", supported_names());
                 return Ok(());
             }
             "--input" => input = Some(value(&mut args, "--input")?),
             "--output" => output = Some(value(&mut args, "--output")?),
-            "--type" => type_name = Some(value(&mut args, "--type")?),
+            "-q" | "--type" => type_name = Some(value(&mut args, arg.as_str())?),
             other => return Err(format!("unknown argument: {other}\n{USAGE}")),
         }
     }
@@ -267,6 +324,10 @@ fn run() -> std::result::Result<(), String> {
     let output = output.ok_or_else(|| format!("missing --output\n{USAGE}"))?;
     let type_name = type_name.ok_or_else(|| format!("missing --type\n{USAGE}"))?;
     let target = parse_type(&type_name)?;
+    let ftype = match target {
+        Target::Single(ty) => ftype_for(ty),
+        Target::Q4KMixed => FType::MostlyQ4KM,
+    };
 
     let input_size = fs::metadata(&input)
         .map_err(|e| format!("failed to stat '{input}': {e}"))?
@@ -285,17 +346,36 @@ fn run() -> std::result::Result<(), String> {
         return Err(String::from("tensor count mismatch in gguf_init_from_file"));
     }
 
-    let metadata = copy_metadata(&ctx, target);
+    let metadata = copy_metadata(&ctx, ftype);
+    let arch_name = kv_str(&ctx, "general.architecture");
+    let arch = arch_from_string(&arch_name);
+    let n_block = kv_u32(&ctx, "block_count") as i32;
+    let n_shared = kv_u32(&ctx, &format!("{arch_name}.attention.shared_kv_layers")) as i32;
+    let n_unused_from = if n_shared > 0 && n_shared <= n_block {
+        n_block - n_shared
+    } else {
+        -1
+    };
+    let params = QuantizeParams::default();
     let mut tensors = Vec::with_capacity(ctx.info.len());
     for (info, src) in ctx.info.iter().zip(tensors_src.iter()) {
         let src_ty = QType::from_i32(info.t.type_ as i32)
             .ok_or_else(|| format!("unsupported input tensor type for '{}'", info.t.name))?;
+        let tensor_ty = target_for_tensor(
+            target,
+            &info.t.name,
+            info.t.ne,
+            src_ty,
+            arch,
+            &params,
+            n_unused_from,
+        );
         tensors.push(convert_tensor(
             &info.t.name,
             info.t.ne,
             src_ty,
             &src.data,
-            target,
+            tensor_ty,
         )?);
     }
     save_model(&output, &tensors, &metadata)
@@ -303,10 +383,14 @@ fn run() -> std::result::Result<(), String> {
     let output_size = fs::metadata(&output)
         .map_err(|e| format!("failed to stat '{output}': {e}"))?
         .len();
+    let type_label = match target {
+        Target::Single(ty) => ty.name(),
+        Target::Q4KMixed => "q4_k_m",
+    };
     println!(
         "input={input_size} bytes output={output_size} bytes tensors={} type={}",
         tensors.len(),
-        target.name()
+        type_label
     );
     Ok(())
 }
