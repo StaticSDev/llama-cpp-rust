@@ -187,7 +187,7 @@ impl QuantizeState {
     }
 }
 
-fn use_more_bits(i_layer: usize, n_layers: usize) -> bool {
+pub(super) fn use_more_bits(i_layer: usize, n_layers: usize) -> bool {
     i_layer < n_layers / 8 || i_layer >= 7 * n_layers / 8 || (i_layer - n_layers / 8) % 3 == 2
 }
 
@@ -626,8 +626,17 @@ impl QuantizeState {
                 new_type = manual;
             }
             if manual == QType::Count && !params.pure {
-                new_type =
-                    self.tensor_get_type_impl(new_type, tensor, params.ftype, tm.category)?;
+                if params.ftype == FType::MostlyQ4KM {
+                    new_type = super::target_types::q4_k_m_tensor_type(
+                        &tensor.name,
+                        tensor.ne[0],
+                        -1,
+                        self.model.n_layer_all as i32,
+                    );
+                } else {
+                    new_type =
+                        self.tensor_get_type_impl(new_type, tensor, params.ftype, tm.category)?;
+                }
             }
             new_type = self.tensor_type_fallback(tensor, new_type)?;
         }

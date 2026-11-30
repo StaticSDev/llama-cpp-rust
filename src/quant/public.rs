@@ -81,14 +81,45 @@ mod tests {
         let mut qs = llama_quant_init(model, &params);
         let tensors = vec![QTensor {
             name: "blk.0.attn_v.weight".into(),
-            ne: [128, 4096, 1, 1],
+            ne: [4096, 4096, 1, 1],
             ty: QType::F16,
             data: Vec::new(),
             split: 0,
             offset: 0,
         }];
         let types = llama_quant_compute_types(&mut qs, FType::MostlyQ4KM, &tensors).unwrap();
-        assert_eq!(types.len(), 1);
-        assert!(types[0].is_quantized());
+        assert_eq!(types, vec![QType::Q6K]);
+    }
+
+    #[test]
+    fn compute_types_matches_cli_q4_k_m_rule() {
+        let mut desc = ModelQuantizeDesc::default();
+        desc.architecture = "llama".into();
+        desc.n_layer = 32;
+        desc.n_head = 32;
+        desc.n_head_kv = 8;
+        let model = llama_quant_model_from_metadata(&desc).unwrap();
+        let params = QuantizeParams::default();
+        let mut qs = llama_quant_init(model, &params);
+        let names = [
+            "blk.0.attn_qkv.weight",
+            "blk.10.attn_v.weight",
+            "blk.0.ffn_down.weight",
+            "blk.10.ffn_down.weight",
+            "blk.0.attn_k.weight",
+        ];
+        let tensors: Vec<QTensor> = names
+            .iter()
+            .map(|&name| QTensor {
+                name: name.into(),
+                ne: [4096, 4096, 1, 1],
+                ty: QType::F16,
+                data: Vec::new(),
+                split: 0,
+                offset: 0,
+            })
+            .collect();
+        let types = llama_quant_compute_types(&mut qs, FType::MostlyQ4KM, &tensors).unwrap();
+        assert_eq!(types, vec![QType::Q5K, QType::Q4K, QType::Q6K, QType::Q4K, QType::Q4K]);
     }
 }

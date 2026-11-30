@@ -1,6 +1,7 @@
 //! Types used by the `--target-bpw` / `--target-size` optimizer.
 
-use super::names::{tensor_get_category, tensor_name_match_unused_kv, TensorCategory};
+use super::names::{parse_block, tensor_get_category, tensor_name_match_unused_kv, TensorCategory};
+use super::state::use_more_bits;
 use super::types::QType;
 
 /// Candidate quantization type and its measured properties.
@@ -77,15 +78,28 @@ pub const QUANT_TYPES: [QType; 21] = [
     QType::Bf16,
 ];
 
-/// `q4_k_m` tensor rule: K-quants for weights, higher precision for the
-/// tensors that carry the most quantization loss.
-pub fn q4_k_m_tensor_type(name: &str, ncols: i64, n_unused_from: i32) -> QType {
+/// `q4_k_m` tensor rule: fused qkv uses Q5_K; sensitive tensors get more bits.
+///
+/// `n_layer` comes from the GGUF block count. `n_unused_from` marks layers whose
+/// KV cache is shared with an earlier layer.
+pub fn q4_k_m_tensor_type(
+    name: &str,
+    ncols: i64,
+    n_unused_from: i32,
+    n_layer: i32,
+) -> QType {
+    let layer = parse_block(name).unwrap_or(0).max(0) as usize;
+    let layers = n_layer.max(0) as usize;
     let mut ty = match tensor_get_category(name) {
-        TensorCategory::TokenEmbd
-        | TensorCategory::Output
-        | TensorCategory::AttentionV
-        | TensorCategory::AttentionQkv
-        | TensorCategory::AttentionKvB => QType::Q6K,
+        TensorCategory::TokenEmbd | TensorCategory::Output => QType::Q6K,
+        TensorCategory::AttentionQkv | TensorCategory::AttentionKvB => QType::Q5K,
+        TensorCategory::AttentionV | TensorCategory::FfnDown => {
+            if use_more_bits(layer, layers) {
+                QType::Q6K
+            } else {
+                QType::Q4K
+            }
+        }
         _ => QType::Q4K,
     };
     if tensor_name_match_unused_kv(name, n_unused_from) {
@@ -162,33 +176,76 @@ mod tests {
     #[test]
     fn q4_k_m_type_selection() {
         assert_eq!(
-            q4_k_m_tensor_type("token_embd.weight", 4096, -1),
-            QType::Q6K
-        );
-        assert_eq!(q4_k_m_tensor_type("output.weight", 4096, -1), QType::Q6K);
-        assert_eq!(
-            q4_k_m_tensor_type("blk.0.attn_v.weight", 4096, -1),
+            q4_k_m_tensor_type("token_embd.weight", 4096, -1, 32),
             QType::Q6K
         );
         assert_eq!(
-            q4_k_m_tensor_type("blk.0.attn_qkv.weight", 4096, -1),
+            q4_k_m_tensor_type("output.weight", 4096, -1, 32),
             QType::Q6K
         );
         assert_eq!(
-            q4_k_m_tensor_type("blk.0.attn_k.weight", 4096, -1),
+            q4_k_m_tensor_type("blk.0.attn_v.weight", 4096, -1, 32),
+            QType::Q6K
+        );
+        assert_eq!(
+            q4_k_m_tensor_type("blk.10.attn_v.weight", 4096, -1, 32),
             QType::Q4K
         );
         assert_eq!(
-            q4_k_m_tensor_type("blk.0.ffn_down.weight", 4096, -1),
+            q4_k_m_tensor_type("blk.0.attn_k.weight", 4096, -1, 32),
             QType::Q4K
         );
         assert_eq!(
-            q4_k_m_tensor_type("blk.10.attn_v.weight", 4096, 8),
+            q4_k_m_tensor_type("blk.10.attn_v.weight", 4096, 8, 32),
             QType::Q4_0
         );
         assert_eq!(
-            q4_k_m_tensor_type("blk.0.ffn_up.weight", 300, -1),
+            q4_k_m_tensor_type("blk.0.ffn_up.weight", 300, -1, 32),
             QType::F16
+        );
+    }
+
+    #[test]
+    fn q4_k_m_fused_qkv_uses_q5_k() {
+        assert_eq!(
+            q4_k_m_tensor_type("blk.0.attn_qkv.weight", 4096, -1, 32),
+            QType::Q5K
+        );
+        assert_eq!(
+            q4_k_m_tensor_type("blk.10.attn_qkv.weight", 4096, -1, 32),
+            QType::Q5K
+        );
+        assert_eq!(
+            q4_k_m_tensor_type("blk.0.attn_kv_b.weight", 4096, -1, 32),
+            QType::Q5K
+        );
+        assert_eq!(
+            q4_k_m_tensor_type("blk.0.attn_qkv.weight", 300, -1, 32),
+            QType::F16
+        );
+    }
+
+    #[test]
+    fn q4_k_m_use_more_bits_layers() {
+        assert_eq!(
+            q4_k_m_tensor_type("blk.0.ffn_down.weight", 4096, -1, 32),
+            QType::Q6K
+        );
+        assert_eq!(
+            q4_k_m_tensor_type("blk.6.ffn_down.weight", 4096, -1, 32),
+            QType::Q6K
+        );
+        assert_eq!(
+            q4_k_m_tensor_type("blk.31.ffn_down.weight", 4096, -1, 32),
+            QType::Q6K
+        );
+        assert_eq!(
+            q4_k_m_tensor_type("blk.10.ffn_down.weight", 4096, -1, 32),
+            QType::Q4K
+        );
+        assert_eq!(
+            q4_k_m_tensor_type("blk.28.attn_v.weight", 4096, -1, 32),
+            QType::Q6K
         );
     }
 }

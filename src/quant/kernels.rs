@@ -6,7 +6,9 @@
 //! return a descriptive error so a backend can supply its own implementation.
 
 use crate::core::{Error, Result};
-use crate::ggml::quants::{fp16_to_fp32, fp32_to_fp16};
+use crate::ggml::quants::{
+    dequantize_row_q5_K, fp16_to_fp32, fp32_to_fp16, quantize_q5_K, BlockQ5K,
+};
 
 use super::types::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, QType};
 
@@ -624,6 +626,30 @@ fn dequant_q6_k(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+fn block_q5_k_from_bytes(src: &[u8]) -> BlockQ5K {
+    let mut b = BlockQ5K {
+        d: 0,
+        dmin: 0,
+        scales: [0; 12],
+        qh: [0; QK_K / 8],
+        qs: [0; QK_K / 2],
+    };
+    b.d = u16::from_le_bytes([src[0], src[1]]);
+    b.dmin = u16::from_le_bytes([src[2], src[3]]);
+    b.scales.copy_from_slice(&src[4..16]);
+    b.qh.copy_from_slice(&src[16..48]);
+    b.qs.copy_from_slice(&src[48..176]);
+    b
+}
+
+fn block_q5_k_to_bytes(b: &BlockQ5K, dst: &mut [u8]) {
+    dst[0..2].copy_from_slice(&b.d.to_le_bytes());
+    dst[2..4].copy_from_slice(&b.dmin.to_le_bytes());
+    dst[4..16].copy_from_slice(&b.scales);
+    dst[16..48].copy_from_slice(&b.qh);
+    dst[48..176].copy_from_slice(&b.qs);
+}
+
 fn quant_q8_0(x: &[f32], dst: &mut [u8], w: Option<&[f32]>) {
     let (amax, _) = max_abs(x);
     let d = weighted_scale(x, w, amax / 127.0, 127.0);
@@ -676,6 +702,7 @@ impl Quantizer for NativeQuantizer {
             | QType::Q5_1
             | QType::Q8_0
             | QType::Q4K
+            | QType::Q5K
             | QType::Q6K => {
                 let bs = ty.blck_size() as usize;
                 if dst.len() % bs != 0 {
@@ -701,6 +728,11 @@ impl Quantizer for NativeQuantizer {
                         QType::Q5_1 => dequant_q5_1(s, d),
                         QType::Q8_0 => dequant_q8_0(s, d),
                         QType::Q4K => dequant_q4_k(s, d),
+                        QType::Q5K => dequantize_row_q5_K(
+                            std::slice::from_mut(&mut block_q5_k_from_bytes(s)),
+                            d,
+                            d.len(),
+                        )?,
                         QType::Q6K => dequant_q6_k(s, d),
                         _ => unreachable!(),
                     }
@@ -744,6 +776,34 @@ impl Quantizer for NativeQuantizer {
             QType::Bf16 => {
                 for (i, &v) in src.iter().enumerate() {
                     dst[i * 2..i * 2 + 2].copy_from_slice(&f32_to_bf16(v).to_le_bytes());
+                }
+            }
+            QType::Q5K => {
+                if src.len() % QK_K != 0 {
+                    return Err(Error::new(format!(
+                        "row length {} is not divisible by block size {}",
+                        src.len(),
+                        QK_K
+                    )));
+                }
+                let bb = ty.type_size();
+                for b in 0..src.len() / QK_K {
+                    let w = imatrix.and_then(|m| m.get(b * QK_K..(b + 1) * QK_K));
+                    let mut block = BlockQ5K {
+                        d: 0,
+                        dmin: 0,
+                        scales: [0; 12],
+                        qh: [0; QK_K / 8],
+                        qs: [0; QK_K / 2],
+                    };
+                    quantize_q5_K(
+                        &src[b * QK_K..(b + 1) * QK_K],
+                        std::slice::from_mut(&mut block),
+                        1,
+                        QK_K,
+                        w,
+                    )?;
+                    block_q5_k_to_bytes(&block, &mut dst[b * bb..(b + 1) * bb]);
                 }
             }
             QType::Q4_0
@@ -913,6 +973,10 @@ mod tests {
         assert_eq!(QType::Q4K.blck_size(), 256);
         assert_eq!(QType::Q4K.bits_per_weight(), 4.5);
         assert_eq!(QType::Q4K.name(), "q4_K");
+        assert_eq!(QType::Q5K.type_size(), 176);
+        assert_eq!(QType::Q5K.blck_size(), 256);
+        assert_eq!(QType::Q5K.bits_per_weight(), 5.5);
+        assert_eq!(QType::Q5K.name(), "q5_K");
         assert_eq!(QType::Q6K.type_size(), 210);
         assert_eq!(QType::Q6K.blck_size(), 256);
         assert_eq!(QType::Q6K.name(), "q6_K");
@@ -930,7 +994,8 @@ mod tests {
     #[test]
     fn k_quants_match_ggml_reference_bytes() {
         use crate::ggml::quants::{
-            quantize_row_q4_K_ref, quantize_row_q6_K_ref, BlockQ4K, BlockQ6K,
+            quantize_row_q4_K_ref, quantize_row_q5_K_ref, quantize_row_q6_K_ref, BlockQ4K,
+            BlockQ5K, BlockQ6K,
         };
         let x = synthetic_row();
         let q = NativeQuantizer;
@@ -946,6 +1011,26 @@ mod tests {
             ref4.extend_from_slice(&b.qs);
         }
         assert_eq!(ours4, ref4);
+
+        let mut ours5 = vec![0u8; 2 * 176];
+        q.quantize_row(QType::Q5K, &x, &mut ours5, None).unwrap();
+        let mut b5 = [BlockQ5K {
+            d: 0,
+            dmin: 0,
+            scales: [0; 12],
+            qh: [0; 32],
+            qs: [0; 128],
+        }; 2];
+        quantize_row_q5_K_ref(&x, &mut b5, x.len()).unwrap();
+        let mut ref5 = Vec::new();
+        for b in &b5 {
+            ref5.extend_from_slice(&b.d.to_le_bytes());
+            ref5.extend_from_slice(&b.dmin.to_le_bytes());
+            ref5.extend_from_slice(&b.scales);
+            ref5.extend_from_slice(&b.qh);
+            ref5.extend_from_slice(&b.qs);
+        }
+        assert_eq!(ours5, ref5);
 
         let mut ours6 = vec![0u8; 2 * 210];
         q.quantize_row(QType::Q6K, &x, &mut ours6, None).unwrap();
@@ -981,6 +1066,41 @@ mod tests {
             .sum::<f64>()
             / x.len() as f64;
         assert!(mse < 0.01, "q4_K mse {mse}");
+    }
+
+    #[test]
+    fn q5_k_round_trip_error_bound() {
+        let x = synthetic_row();
+        let q = NativeQuantizer;
+        let mut buf = vec![0u8; 2 * 176];
+        assert_eq!(q.quantize_row(QType::Q5K, &x, &mut buf, None).unwrap(), 352);
+        let mut out = vec![0.0f32; x.len()];
+        q.dequantize_row(QType::Q5K, &buf, &mut out).unwrap();
+        let mae: f64 = x
+            .iter()
+            .zip(out.iter())
+            .map(|(a, b)| (*a as f64 - *b as f64).abs())
+            .sum::<f64>()
+            / x.len() as f64;
+        assert!(mae < 0.05, "q5_K mae {mae}");
+    }
+
+    #[test]
+    fn q5_k_dequant_byte_layout() {
+        let q = NativeQuantizer;
+        let mut buf = vec![0u8; 176];
+        buf[0..2].copy_from_slice(&fp32_to_fp16(0.25).to_le_bytes());
+        buf[2..4].copy_from_slice(&fp32_to_fp16(0.5).to_le_bytes());
+        buf[4] = 16;
+        buf[5] = 8;
+        buf[16] = 0x01;
+        buf[48] = 3 | (5 << 4);
+        let mut out = vec![0.0f32; 256];
+        q.dequantize_row(QType::Q5K, &buf, &mut out).unwrap();
+        let d = fp16_to_fp32(fp32_to_fp16(0.25));
+        assert_eq!(out[0], d * 16.0 * 19.0);
+        assert_eq!(out[32], d * 8.0 * 5.0);
+        assert_eq!(out[1], 0.0);
     }
 
     #[test]

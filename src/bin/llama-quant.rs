@@ -128,6 +128,7 @@ fn target_for_tensor(
     arch: llama_cpp_rust::arch::Arch,
     params: &QuantizeParams,
     n_unused_from: i32,
+    n_layer: i32,
 ) -> QType {
     match target {
         Target::Single(ty) => ty,
@@ -143,7 +144,7 @@ fn target_for_tensor(
             if !tensor_allows_quantization(params, arch, &tensor) {
                 return src_ty;
             }
-            q4_k_m_tensor_type(name, ne[0], n_unused_from)
+            q4_k_m_tensor_type(name, ne[0], n_unused_from, n_layer)
         }
     }
 }
@@ -369,6 +370,7 @@ fn run() -> std::result::Result<(), String> {
             arch,
             &params,
             n_unused_from,
+            n_block,
         );
         tensors.push(convert_tensor(
             &info.t.name,
@@ -399,5 +401,55 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("error: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q4_k_m_targets_fused_qkv_with_q5_k() {
+        let params = QuantizeParams::default();
+        let arch = arch_from_string("llama");
+        let ty = target_for_tensor(
+            Target::Q4KMixed,
+            "blk.0.attn_qkv.weight",
+            [4096, 4096, 1, 1],
+            QType::F16,
+            arch,
+            &params,
+            -1,
+            32,
+        );
+        assert_eq!(ty, QType::Q5K);
+    }
+
+    #[test]
+    fn q4_k_m_targets_respect_unused_kv_and_shape() {
+        let params = QuantizeParams::default();
+        let arch = arch_from_string("llama");
+        let unused = target_for_tensor(
+            Target::Q4KMixed,
+            "blk.10.attn_v.weight",
+            [4096, 4096, 1, 1],
+            QType::F16,
+            arch,
+            &params,
+            8,
+            32,
+        );
+        assert_eq!(unused, QType::Q4_0);
+        let odd = target_for_tensor(
+            Target::Q4KMixed,
+            "blk.0.ffn_up.weight",
+            [300, 4096, 1, 1],
+            QType::F16,
+            arch,
+            &params,
+            -1,
+            32,
+        );
+        assert_eq!(odd, QType::F16);
     }
 }
