@@ -240,14 +240,10 @@ __device__ __forceinline__ float lcr_mv_q4_k_dp4a(const uint8_t * __restrict__ r
             const int g = gbase + t * 4;
             const int is = 2 * (g >> 1) + (g & 1);
             float d = 0.0f, dm = 0.0f;
-            if ((lane & 7) == 0) {
-                uint8_t sc, m;
-                lcr_get_scale_min_k4(is, blk->scales, sc, m);
-                d = dall * (float)sc;
-                dm = dmin * (float)m;
-            }
-            d = __shfl_sync(0xFFFFFFFFu, d, 0, 8);
-            dm = __shfl_sync(0xFFFFFFFFu, dm, 0, 8);
+            uint8_t sc, m;
+            lcr_get_scale_min_k4(is, blk->scales, sc, m);
+            d = dall * (float)sc;
+            dm = dmin * (float)m;
             const uint32_t word = __ldg((const uint32_t *)
                 (blk->qs + 32 * (g >> 1) + 4 * (lane & 7)));
             const int32_t qp = (g & 1) ? (int32_t)((word >> 4) & 0x0F0F0F0Fu)
@@ -292,14 +288,10 @@ __device__ __forceinline__ float lcr_mv_q5_k_dp4a(const uint8_t * __restrict__ r
         for (int t = 0; t < 2; ++t) {
             const int g = gbase + t * 4;
             float d = 0.0f, dm = 0.0f;
-            if ((lane & 7) == 0) {
-                uint8_t sc, m;
-                lcr_get_scale_min_k4(g, blk->scales, sc, m);
-                d = dall * (float)sc;
-                dm = dmin * (float)m;
-            }
-            d = __shfl_sync(0xFFFFFFFFu, d, 0, 8);
-            dm = __shfl_sync(0xFFFFFFFFu, dm, 0, 8);
+            uint8_t sc, m;
+            lcr_get_scale_min_k4(g, blk->scales, sc, m);
+            d = dall * (float)sc;
+            dm = dmin * (float)m;
             const uint32_t word = __ldg((const uint32_t *)
                 (blk->qs + 32 * (g >> 1) + 4 * (lane & 7)));
             const uint32_t qhw = __ldg((const uint32_t *)
@@ -348,13 +340,9 @@ __device__ __forceinline__ float lcr_mv_q6_k_dp4a(const uint8_t * __restrict__ r
             const int group = g & 3;
             const int is0 = 8 * ip + 2 * group;
             float s0 = 0.0f, s1 = 0.0f;
-            if ((lane & 7) == 0) {
-                const uint16_t ss = __ldg((const uint16_t *)(blk->scales + is0));
-                s0 = (float)(int8_t)ss;
-                s1 = (float)(int8_t)(ss >> 8);
-            }
-            s0 = __shfl_sync(0xFFFFFFFFu, s0, 0, 8);
-            s1 = __shfl_sync(0xFFFFFFFFu, s1, 0, 8);
+            const uint16_t ss = __ldg((const uint16_t *)(blk->scales + is0));
+            s0 = (float)(int8_t)ss;
+            s1 = (float)(int8_t)(ss >> 8);
             const uint16_t *qlp = (const uint16_t *)
                 (blk->ql + 64 * ip + 32 * (group & 1) + 4 * (lane & 7));
             const uint16_t *qhp = (const uint16_t *)
