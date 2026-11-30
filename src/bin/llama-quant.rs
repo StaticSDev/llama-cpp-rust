@@ -38,6 +38,7 @@ const SUPPORTED: &[(&str, QType)] = &[
     ("q5_1", QType::Q5_1),
     ("q8_0", QType::Q8_0),
     ("q4_k", QType::Q4K),
+    ("q5_k", QType::Q5K),
     ("q6_k", QType::Q6K),
 ];
 
@@ -75,6 +76,7 @@ fn parse_type(name: &str) -> std::result::Result<Target, String> {
 fn ftype_for(ty: QType) -> FType {
     match ty {
         QType::Q4K => FType::MostlyQ4KM,
+        QType::Q5K => FType::MostlyQ5KM,
         QType::Q6K => FType::MostlyQ6K,
         QType::F32 => FType::AllF32,
         QType::F16 => FType::MostlyF16,

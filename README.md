@@ -70,6 +70,23 @@ API:
 
 ---
 
+## Quantization
+
+`llama-quant` converts GGUF tensors in pure Rust. Supported outputs: `f32`,
+`f16`, `bf16`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`, `q4_k`, `q5_k`, `q6_k`
+and the mixed `q4_k_m` target:
+
+```sh
+cargo build --release --bin llama-quant
+target/release/llama-quant --input input.gguf --output output-q4_k_m.gguf -q q4_k_m
+```
+
+`q4_k_m` follows the upstream mix: Q6_K for embeddings, output and attention
+value tensors, Q5_K for fused QKV, Q4_K for the rest, and Q4_0 for unused KV
+tensors. Imatrix input is accepted where the upstream quantizer requires it.
+
+---
+
 ## Speed benchmark
 
 Measured with `bench/speed_bench.py` on the same prompt. Each engine runs in
