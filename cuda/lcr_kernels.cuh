@@ -74,6 +74,7 @@ int lcr_op_gdn_fused(void *ctx,
                      const float *alpha, const float *bias, const float *a,
                      const float *beta_raw,
                      const float *q, const float *k, const float *v,
+                     const float *z, const float *norm_w, float eps,
                      float *state, float *out,
                      int n_v, int n_k, int d);
 int lcr_op_attn(void *ctx, const float *q, const float *k, const float *v,

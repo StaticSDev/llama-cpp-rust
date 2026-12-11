@@ -608,20 +608,14 @@ impl GpuWorkspace {
                     self.conv_out,
                     self.conv_out.wrapping_add(d.key_dim as usize),
                     self.conv_out.wrapping_add((2 * d.key_dim) as usize),
+                    self.z,
+                    r.norm.cast::<f32>(),
+                    self.eps,
                     state.state.cast::<f32>(),
                     self.gdn_out,
                     d.nv,
                     d.nk,
                     d.ds,
-                )?;
-                cuda.op_gdn_post(
-                    self.gdn_out,
-                    self.z,
-                    r.norm.cast::<f32>(),
-                    self.gdn_out,
-                    d.nv,
-                    d.ds,
-                    self.eps,
                 )?;
                 cuda.matvec_device(r.out, self.gdn_out, self.attn)?;
                 li += 1;
@@ -881,20 +875,14 @@ impl GpuWorkspace {
                             conv_i,
                             conv_i.wrapping_add(d.key_dim as usize),
                             conv_i.wrapping_add((2 * d.key_dim) as usize),
+                            self.batch_z.wrapping_add(t * value_dim),
+                            r.norm.cast::<f32>(),
+                            self.eps,
                             state.state.cast::<f32>(),
                             gdn_i,
                             d.nv,
                             d.nk,
                             d.ds,
-                        )?;
-                        cuda.op_gdn_post(
-                            gdn_i,
-                            self.batch_z.wrapping_add(t * value_dim),
-                            r.norm.cast::<f32>(),
-                            gdn_i,
-                            d.nv,
-                            d.ds,
-                            self.eps,
                         )?;
                     } else {
                         let f = layer

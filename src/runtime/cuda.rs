@@ -223,6 +223,9 @@ unsafe extern "C" {
         q: *const f32,
         k: *const f32,
         v: *const f32,
+        z: *const f32,
+        norm_w: *const f32,
+        eps: f32,
         state: *mut f32,
         out: *mut f32,
         n_v: c_int,
@@ -267,16 +270,6 @@ unsafe extern "C" {
     fn lcr_op_l2norm_heads(
         ctx: *mut c_void,
         x: *mut f32,
-        n_heads: c_int,
-        head_dim: c_int,
-        eps: f32,
-    ) -> c_int;
-    fn lcr_op_gdn_post(
-        ctx: *mut c_void,
-        gdn: *const f32,
-        z: *const f32,
-        norm_w: *const f32,
-        y: *mut f32,
         n_heads: c_int,
         head_dim: c_int,
         eps: f32,
@@ -763,6 +756,9 @@ impl CudaWeights {
         q: *const f32,
         k: *const f32,
         v: *const f32,
+        z: *const f32,
+        norm_w: *const f32,
+        eps: f32,
         state: *mut f32,
         out: *mut f32,
         n_v: c_int,
@@ -771,7 +767,8 @@ impl CudaWeights {
     ) -> Result<()> {
         let rc = unsafe {
             lcr_op_gdn_fused(
-                self.ctx, alpha, bias, a, beta_raw, q, k, v, state, out, n_v, n_k, d,
+                self.ctx, alpha, bias, a, beta_raw, q, k, v, z, norm_w, eps, state, out, n_v,
+                n_k, d,
             )
         };
         check_rc("lcr_op_gdn_fused", rc)
@@ -837,20 +834,6 @@ impl CudaWeights {
     ) -> Result<()> {
         let rc = unsafe { lcr_op_l2norm_heads(self.ctx, x, n_heads, head_dim, eps) };
         check_rc("lcr_op_l2norm_heads", rc)
-    }
-
-    pub(crate) fn op_gdn_post(
-        &self,
-        gdn: *const f32,
-        z: *const f32,
-        norm_w: *const f32,
-        y: *mut f32,
-        n_heads: c_int,
-        head_dim: c_int,
-        eps: f32,
-    ) -> Result<()> {
-        let rc = unsafe { lcr_op_gdn_post(self.ctx, gdn, z, norm_w, y, n_heads, head_dim, eps) };
-        check_rc("lcr_op_gdn_post", rc)
     }
 
     pub(crate) fn op_argmax(&self, x: *const f32, n: c_int, out: *mut c_int) -> Result<()> {

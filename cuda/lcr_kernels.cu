@@ -1632,6 +1632,7 @@ __device__ __forceinline__ float lcr_softplus(float x) {
 __global__ void lcr_gdn_fused_kernel(const float *alpha, const float *bias,
                                      const float *a, const float *beta_raw,
                                      const float *q, const float *k, const float *v,
+                                     const float *z, const float *norm_w, float eps,
                                      float *state, float *out, int n_k, int d) {
     extern __shared__ float smem[];
     const int h = blockIdx.x;
@@ -1652,6 +1653,8 @@ __global__ void lcr_gdn_fused_kernel(const float *alpha, const float *bias,
     const float decay = smem[2 * d];
     const float b = smem[2 * d + 1];
     const float inv = rsqrtf((float)d);
+    float *sacc = smem + 2 * d + 2;
+    float val = 0.0f;
     for (int j = tid; j < d; j += blockDim.x) {
         float *row = state + (size_t)h * d * d + (size_t)j * d;
         float kdot = 0.0f;
@@ -1665,7 +1668,18 @@ __global__ void lcr_gdn_fused_kernel(const float *alpha, const float *bias,
             row[t] += delta * sk[t];
             acc += row[t] * sq[t];
         }
-        out[(size_t)h * d + j] = acc * inv;
+        val = acc * inv;
+        sacc[j] = val;
+    }
+    __syncthreads();
+    // Fused gdn_post epilogue: RMSNorm over this head, SiLU-gated by z.
+    __shared__ float tmp[LCR_BLOCK_SIZE / 32];
+    float ss = (tid < d) ? val * val : 0.0f;
+    const float inv_post = rsqrtf(lcr_block_sum(ss, tmp) / (float)d + eps);
+    for (int j = tid; j < d; j += blockDim.x) {
+        const float zv = z[(size_t)h * d + j];
+        const float silu = zv / (1.0f + expf(-zv));
+        out[(size_t)h * d + j] = silu * (sacc[j] * norm_w[j] * inv_post);
     }
 }
 
@@ -2226,9 +2240,11 @@ int lcr_op_gdn_fused(void *ctx,
                      const float *alpha, const float *bias, const float *a,
                      const float *beta_raw,
                      const float *q, const float *k, const float *v,
+                     const float *z, const float *norm_w, float eps,
                      float *state, float *out,
                      int n_v, int n_k, int d) {
     if (!ctx || !alpha || !bias || !a || !beta_raw || !q || !k || !v ||
+        !z || !norm_w || eps < 0.0f ||
         !state || !out || n_v <= 0 || n_k <= 0 || d <= 0 || n_v % n_k != 0) {
         return LCR_ERR_ARG;
     }
@@ -2236,9 +2252,9 @@ int lcr_op_gdn_fused(void *ctx,
     if (cudaSetDevice(c->device) != cudaSuccess) {
         return LCR_ERR_CUDA;
     }
-    const size_t smem_bytes = (size_t)(2 * d + 2) * sizeof(float);
+    const size_t smem_bytes = (size_t)(3 * d + 2) * sizeof(float);
     lcr_gdn_fused_kernel<<<n_v, LCR_BLOCK_SIZE, smem_bytes, c->stream>>>(
-        alpha, bias, a, beta_raw, q, k, v, state, out, n_k, d);
+        alpha, bias, a, beta_raw, q, k, v, z, norm_w, eps, state, out, n_k, d);
     if (cudaGetLastError() != cudaSuccess) {
         return LCR_ERR_CUDA;
     }
