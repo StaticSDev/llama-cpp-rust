@@ -11,6 +11,7 @@
   }
   const OPTIONS = { n_predict: 2048, temp: 0, top_p: 0.9 };
   const TITLE_MAX = 36;
+  const STREAM_RENDER_MS = 120;
 
   const $ = (id) => document.getElementById(id);
   const el = {
@@ -693,6 +694,40 @@
       paintTelemetry(live);
     }, 250);
 
+    let streamRenderTimer = 0;
+    let lastStreamRenderAt = 0;
+
+    function cancelStreamRender() {
+      if (streamRenderTimer) {
+        window.clearTimeout(streamRenderTimer);
+        streamRenderTimer = 0;
+      }
+    }
+
+    function flushStreamRender() {
+      cancelStreamRender();
+      const view = messageViews.get(replyMsg.id);
+      if (!view) return;
+      const parts = splitReply(replyMsg.text);
+      replyMsg.reasoning = parts.reasoning;
+      lastStreamRenderAt = performance.now();
+      // setReasoning does not touch the expanded/collapsed state, and the
+      // same elements are reused, so the user's choice is preserved.
+      setReasoning(view, parts.reasoning);
+      renderMarkdown(parts.answer, view.body);
+      scrollBottom();
+    }
+
+    function scheduleStreamRender() {
+      if (streamRenderTimer) return;
+      const elapsed = performance.now() - lastStreamRenderAt;
+      if (elapsed >= STREAM_RENDER_MS) {
+        flushStreamRender();
+        return;
+      }
+      streamRenderTimer = window.setTimeout(flushStreamRender, STREAM_RENDER_MS - elapsed);
+    }
+
     try {
       const response = await fetch('/api/chat/stream', {
         method: 'POST',
@@ -733,21 +768,16 @@
           live.tokens += 1;
           replyMsg.text += typeof event.text === 'string' ? event.text : '';
 
-          const parts = splitReply(replyMsg.text);
-          replyMsg.reasoning = parts.reasoning;
           const view = messageViews.get(replyMsg.id);
-          if (view) {
-            // Keep the user's expanded/collapsed choice while tokens stream in.
-            setReasoning(view, parts.reasoning);
-            renderMarkdown(parts.answer, view.body);
-          }
+          // Throttle the expensive splitReply + Markdown rebuilds; telemetry
+          // and save scheduling below still run on every token.
+          scheduleStreamRender();
 
           live.elapsedMs = performance.now() - firstTokenAt;
           live.tokS = Number(rate(live.tokens, live.elapsedMs / 1000));
           if (view) view.run.textContent = live.tokens + ' tok · ' + live.tokS.toFixed(1) + ' tok/s';
           el.headNote.textContent = 'Generating';
           paintTelemetry(live);
-          scrollBottom();
           scheduleSave();
 
         } else if (event.type === 'done') {
@@ -762,6 +792,7 @@
           live.prefillPct = 1;
           frozen = true;
 
+          flushStreamRender();
           const view = messageViews.get(replyMsg.id);
           if (view) view.run.textContent = live.tokS.toFixed(1) + ' tok/s · ' + live.tokens + ' tok';
           el.headNote.textContent = 'Done in ' + secs(live.genMs);
@@ -787,10 +818,12 @@
       if (!replyMsg.text.trim()) {
         throw new Error('The model returned an empty reply.');
       }
+      flushStreamRender();
       live.phase = 'done';
       chat.telemetry = { ...live };
 
     } catch (error) {
+      cancelStreamRender();
       live.phase = 'error';
       replyMsg.role = 'error';
       replyMsg.text = error && error.message ? error.message : 'Something went wrong.';
@@ -800,6 +833,7 @@
       frozen = true;
       renderChat();
     } finally {
+      cancelStreamRender();
       window.clearInterval(ticker);
       ticker = 0;
       chat.updatedAt = Date.now();
