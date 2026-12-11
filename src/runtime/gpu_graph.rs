@@ -633,8 +633,7 @@ impl GpuWorkspace {
                 let state = &self.full_states[fi];
                 cuda.matvec3(f.q, f.k, f.v, self.norm, self.qkv, self.head_k, self.head_v)?;
                 self.profile.mark(cuda, 3)?;
-                cuda.zero(self.heads.cast::<c_void>(), d.head_bytes)?;
-                cuda.zero(self.gates.cast::<c_void>(), d.head_bytes)?;
+                // split_qg writes every element of heads and gates.
                 cuda.op_split_qg(self.qkv, self.heads, self.gates, d.n_head, d.hd)?;
                 cuda.op_qk_norm_rope(
                     self.heads,

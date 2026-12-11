@@ -186,10 +186,10 @@ __global__ void lcr_quantize_x_kernel(const float * __restrict__ x, int n,
                                       int8_t * __restrict__ xq,
                                       int8_t * __restrict__ xrq,
                                       float * __restrict__ scales) {
-    const int wid = threadIdx.x >> 5;
+    const int wid = blockIdx.x * (LCR_BLOCK_SIZE / 32) + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     const int nb = (n + 31) >> 5;
-    for (int b = wid; b < nb; b += LCR_BLOCK_SIZE / 32) {
+    for (int b = wid; b < nb; b += gridDim.x * (LCR_BLOCK_SIZE / 32)) {
         const int base = b * 32;
         const float v0 = (base + lane < n) ? __ldg(x + base + lane) : 0.0f;
         float mx = fabsf(v0);
@@ -861,7 +861,11 @@ static void lcr_launch_matvec(cudaStream_t stream, const uint8_t *blob, int type
 
 static void lcr_quantize_x(cudaStream_t stream, const float *x, int in,
                            int8_t *xq, int8_t *xrq, float *xs) {
-    lcr_quantize_x_kernel<<<1, LCR_BLOCK_SIZE, 0, stream>>>(x, in, xq, xrq, xs);
+    const int nb = (in + 31) >> 5;
+    int blocks = (nb + (LCR_BLOCK_SIZE / 32) - 1) / (LCR_BLOCK_SIZE / 32);
+    if (blocks > 64) blocks = 64;
+    if (blocks < 1) blocks = 1;
+    lcr_quantize_x_kernel<<<blocks, LCR_BLOCK_SIZE, 0, stream>>>(x, in, xq, xrq, xs);
 }
 
 static bool lcr_type_needs_q(int type) {
